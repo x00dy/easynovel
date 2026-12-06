@@ -8,8 +8,8 @@ try {
     cargo build --release --locked --features portable --target $target
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE." }
     New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
-    Copy-Item -LiteralPath "target/$target/release/easynovell.exe" -Destination 'dist/EasyNovell-Portable.exe'
-    Get-Item -LiteralPath 'dist/EasyNovell-Portable.exe' | Select-Object FullName, Length
+    Copy-Item -LiteralPath "target/$target/release/easynovel.exe" -Destination 'dist/EasyNovel-Portable.exe'
+    Get-Item -LiteralPath 'dist/EasyNovel-Portable.exe' | Select-Object FullName, Length
 }
 finally {
     if ($null -eq $originalFlags) {

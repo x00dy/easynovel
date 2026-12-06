@@ -1,32 +1,37 @@
-# EasyNovell
+# EasyNovel
 
-EasyNovell is a desktop app for local AI roleplay. It brings model discovery, character setup, and storytelling into one window. EasyNovell sets up the local inference engine for you and keeps conversations on your computer.
+EasyNovel is a desktop app for local AI roleplay. It brings model discovery, character setup, and storytelling into one window. It sets up the local inference engine for you and keeps conversations on your computer.
 
-## What’s in v0.1
+## Features
 
-- **Local models.** Search Hugging Face, download a GGUF variant, or import a file you already have. EasyNovell manages KoboldCpp and supports model families such as Qwen, Gemma, Llama, and Mistral.
+- **Local models.** Search Hugging Face, download a GGUF variant, or import a file you already have. EasyNovel manages KoboldCpp and supports model families such as Qwen, Gemma, Llama, and Mistral.
 - **Hardware guidance.** See estimated memory requirements before downloading a model. Recommendations factor in available RAM, VRAM, and context length, and suggest CPU, GPU, or a split between the two.
 - **Scenarios and character cards.** Write a scenario, define your own role, and add up to 12 characters for the model to play. Import PNG or JSON Character Cards, including portraits embedded in PNGs.
+- **Guided setup and drafting.** Follow the first-run guide, then use your local model to draft scenes or characters for review. Use **Remove** on a character and save the scenario to update the cast.
 - **Local story history.** Replies stream as they’re generated. Stories, settings, and portraits are saved locally, so you can reopen a story and continue.
 - **Eight interface languages.** English is the default. Ukrainian, Polish, Japanese, Spanish, Brazilian Portuguese, Simplified Chinese, and Russian are also available.
 - **Portable Windows x64 build.** Start from a single executable. The app creates an adjacent data folder and downloads KoboldCpp or a local WebView2 runtime when needed.
 
 ## Get started on Windows
 
-Build from PowerShell with Rust’s MSVC toolchain, the Visual C++ Build Tools, and the Windows SDK.
+Download [EasyNovel-Portable.exe](https://github.com/x00dy/easynovel/releases/latest/download/EasyNovel-Portable.exe) for Windows x64. You can also build it from PowerShell with Rust’s MSVC toolchain, the Visual C++ Build Tools, and the Windows SDK.
 
 ```powershell
 .\scripts\build-portable.ps1
 ```
 
-Run the resulting `dist/EasyNovell-Portable.exe` from a writable local folder. To move your setup, take the executable and its `EasyNovell-data` folder together. Imported GGUFs outside that folder and the executable’s directory stay at their original paths.
+Run `EasyNovel-Portable.exe` from a writable local folder. New installations create an `EasyNovel-data` folder next to the executable. To upgrade an older installation, put the new executable beside the existing `EasyNovell-data` folder so the app can reopen it. To move your setup, take the executable and its data folder together. Imported GGUFs outside that folder and the executable’s directory stay at their original paths.
 
 1. Open **Models** to find or import a GGUF, then select **Start model**.
 2. Open **Scenario** to write a setting or import character cards, then save it.
 3. Return to **Story** and enter your first move. Once the model and runtime files are ready, you can play offline.
 
+The **Setup guide** walks you through the first launch and is available from the sidebar. Open **Appearance** to switch between Forest, Black, Dark violet, White, and Beige, or turn on high contrast. These preferences are saved locally.
+
+With a local model running, select **Generate scene** to draft a title, setting, and opening from a prompt. Select **Generate character** to draft a cast member from the current scenario and an optional idea. Review the preview, apply it, and save the scenario.
+
 ## Build and platform notes
 
-- `cargo build --release --locked` builds the standard Windows app at `target/release/easynovell.exe`. It uses the system WebView2 Runtime.
-- The portable build uses the system WebView2 Runtime when available and downloads a local Fixed Version runtime when required. Run `.\EasyNovell-Portable.exe --local-webview` to prepare it before moving to another PC. [Microsoft WebView2 distribution guide](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution#the-fixed-version-runtime-distribution-mode)
-- EasyNovell is built with Rust and Dioxus Desktop. The source includes Apple Silicon and Metal support. macOS build and runtime verification are pending.
+- `cargo build --release --locked` builds the standard Windows app at `target/release/easynovel.exe`. It uses the system WebView2 Runtime.
+- The portable build uses the system WebView2 Runtime when available and downloads a local Fixed Version runtime when required. Run `.\EasyNovel-Portable.exe --local-webview` to prepare it before moving to another PC. [Microsoft WebView2 distribution guide](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution#the-fixed-version-runtime-distribution-mode)
+- EasyNovel is built with Rust and Dioxus Desktop. The source includes Apple Silicon and Metal support. macOS build and runtime verification are pending.

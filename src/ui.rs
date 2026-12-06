@@ -1,6 +1,9 @@
+mod appearance;
 mod compatibility;
 mod editor;
+mod generator;
 mod library;
+mod setup;
 
 use std::{path::PathBuf, sync::LazyLock};
 
@@ -13,7 +16,8 @@ use uuid::Uuid;
 
 use crate::{
     ROOT, STARTUP_ERROR, cards,
-    engine::Engine,
+    draft::Kind as DraftKind,
+    engine::{Endpoint, Engine},
     i18n::{Key as T, Language, Text},
     models::Progress,
     story::{Library, Message, Role, Scene},
@@ -23,6 +27,13 @@ static FOREST: LazyLock<String> = LazyLock::new(|| {
     format!(
         "data:image/png;base64,{}",
         STANDARD.encode(include_bytes!("../static/forest.png"))
+    )
+});
+
+static LOGO: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(include_bytes!("../static/logo.png"))
     )
 });
 
@@ -57,16 +68,26 @@ struct Reply {
 }
 
 #[derive(Clone, Copy)]
+struct Generation {
+    task: Task,
+    draft: Option<DraftKind>,
+}
+
+#[derive(Clone, Copy)]
 struct Ui {
     library: Signal<Library>,
     page: Signal<Page>,
+    setup: Signal<Option<setup::Step>>,
+    editor_draft: Signal<Scene>,
+    character_guide: Signal<generator::Guide>,
+    scene_guide: Signal<generator::Guide>,
     issue: Signal<Option<Text>>,
     info: Signal<Option<Text>>,
     compose: Signal<String>,
     engine: Signal<Option<Engine>>,
     starting: Signal<bool>,
     reply: Signal<Option<Reply>>,
-    generating: Signal<Option<Task>>,
+    generating: Signal<Option<Generation>>,
     stopping: Signal<bool>,
     transfer: Signal<Option<Progress>>,
     download_task: Signal<Option<Task>>,
@@ -121,7 +142,12 @@ impl Ui {
     }
 
     fn choose_scene(mut self, id: Uuid) {
+        if self.library.peek().current_scene == id {
+            self.navigate(Page::Story);
+            return;
+        }
         if self.change(|library| library.current_scene = id) {
+            self.load_editor();
             self.compose.set(String::new());
             self.navigate(Page::Story);
         }
@@ -133,9 +159,23 @@ impl Ui {
             library.current_scene = scene.id;
             library.scenes.insert(0, scene);
         }) {
+            self.load_editor();
             self.compose.set(String::new());
             self.navigate(Page::Scene);
         }
+    }
+
+    fn load_editor(mut self) {
+        if self
+            .generating
+            .peek()
+            .is_some_and(|generation| generation.draft.is_some())
+        {
+            self.stop();
+        }
+        self.editor_draft.set(self.library.peek().scene().clone());
+        self.character_guide.set(generator::Guide::default());
+        self.scene_guide.set(generator::Guide::default());
     }
 
     fn ready(self, model: Option<Uuid>) -> bool {
@@ -145,8 +185,17 @@ impl Ui {
             .is_some_and(|engine| Some(engine.model_id) == model)
     }
 
+    fn selected_endpoint(self) -> Option<Endpoint> {
+        let selected = self.library.peek().selected_model;
+        self.engine
+            .peek()
+            .as_ref()
+            .filter(|engine| Some(engine.model_id) == selected)
+            .map(|engine| engine.endpoint.clone())
+    }
+
     fn send(mut self) {
-        if self.reply.peek().is_some() {
+        if self.generating.peek().is_some() {
             return;
         }
         let content = self.compose.peek().trim().to_owned();
@@ -162,14 +211,7 @@ impl Ui {
         {
             return;
         }
-        let selected = self.library.peek().selected_model;
-        let endpoint = self
-            .engine
-            .peek()
-            .as_ref()
-            .filter(|engine| Some(engine.model_id) == selected)
-            .map(|engine| engine.endpoint.clone());
-        let Some(endpoint) = endpoint else {
+        let Some(endpoint) = self.selected_endpoint() else {
             self.navigate(Page::Models);
             return;
         };
@@ -211,7 +253,7 @@ impl Ui {
                 Ok(()) => {}
             }
         });
-        self.generating.set(Some(task));
+        self.generating.set(Some(Generation { task, draft: None }));
     }
 
     fn finish_reply(mut self) {
@@ -238,9 +280,9 @@ impl Ui {
             return;
         }
         self.stopping.set(true);
-        let task = *self.generating.peek();
-        if let Some(task) = task {
-            task.cancel();
+        let generation = *self.generating.peek();
+        if let Some(generation) = generation {
+            generation.task.cancel();
         }
         let endpoint = self
             .engine
@@ -281,9 +323,15 @@ pub fn App() -> Element {
 
 #[component]
 fn Workspace(initial: Library) -> Element {
+    let show_setup = !initial.setup_complete;
+    let editor_draft = initial.scene().clone();
     let mut ui = Ui {
         library: use_signal(|| initial),
         page: use_signal(|| Page::Story),
+        setup: use_signal(|| show_setup.then_some(setup::Step::Welcome)),
+        editor_draft: use_signal(|| editor_draft),
+        character_guide: use_signal(generator::Guide::default),
+        scene_guide: use_signal(generator::Guide::default),
         issue: use_signal(|| None),
         info: use_signal(|| None),
         compose: use_signal(String::new),
@@ -296,10 +344,18 @@ fn Workspace(initial: Library) -> Element {
         download_task: use_signal(|| None),
     };
     use_context_provider(|| ui);
-    let language = use_memo(move || ui.language());
+    let preferences = use_memo(move || {
+        let library = ui.library.read();
+        (library.language, library.appearance)
+    });
     use_effect(move || {
-        let tag = language().tag();
-        document::eval(&format!("document.documentElement.lang = '{tag}';"));
+        let (language, appearance) = preferences();
+        let tag = language.tag();
+        let theme = appearance.theme.id();
+        let contrast = appearance.high_contrast;
+        document::eval(&format!(
+            "const root = document.documentElement; root.lang = '{tag}'; root.dataset.theme = '{theme}'; root.dataset.contrast = '{contrast}';"
+        ));
     });
     use_future(move || async move {
         loop {
@@ -314,7 +370,7 @@ fn Workspace(initial: Library) -> Element {
             }
         }
     });
-    let language = language();
+    let (language, _) = preferences();
     let page = *ui.page.read();
     let scene = ui.library.read().current_scene;
     let (title, ready) = {
@@ -366,6 +422,7 @@ fn Workspace(initial: Library) -> Element {
                                 }
                             }
                         }
+                        appearance::Menu {}
                     }
                 }
                 if let Some(issue) = issue {
@@ -380,6 +437,9 @@ fn Workspace(initial: Library) -> Element {
                         button { class: "icon-button", aria_label: language.text(T::CloseMessage), onclick: move |_| ui.info.set(None), Icon { name: "close" } }
                     }
                 }
+                if let Some(step) = *ui.setup.read() {
+                    setup::Guide { step }
+                }
                 match page {
                     Page::Story => rsx! { Story { key: "{scene}" } },
                     Page::Scene => rsx! { editor::Editor { key: "{scene}" } },
@@ -392,15 +452,15 @@ fn Workspace(initial: Library) -> Element {
 
 #[component]
 fn Sidebar() -> Element {
-    let ui = use_context::<Ui>();
+    let mut ui = use_context::<Ui>();
     let language = ui.language();
     let state = ui.library.read();
     let current_page = *ui.page.read();
     rsx! {
         aside { class: "sidebar",
             div { class: "brand",
-                span { class: "brand-glyph", Icon { name: "book" } }
-                span { "EasyNovell" }
+                img { class: "brand-logo", src: LOGO.as_str(), alt: "" }
+                span { "EasyNovel" }
             }
             nav { aria_label: "{language.text(T::Navigation)}", class: "navigation",
                 for (page, icon) in [(Page::Story, "book"), (Page::Scene, "pen"), (Page::Models, "layers")] {
@@ -430,7 +490,13 @@ fn Sidebar() -> Element {
                     }
                 }
             }
-            div { class: "sidebar-foot", Icon { name: "lock" } span { "{language.text(T::StoredLocally)}" } }
+            div { class: "sidebar-bottom",
+                button { class: "nav-button setup-link",
+                    onclick: move |_| ui.setup.set(Some(setup::Step::Welcome)),
+                    Icon { name: "guide" } span { "{language.text(T::SetupGuide)}" }
+                }
+                div { class: "sidebar-foot", Icon { name: "lock" } span { "{language.text(T::StoredLocally)}" } }
+            }
         }
     }
 }
@@ -452,6 +518,7 @@ fn Story() -> Element {
         .last()
         .is_some_and(|message| message.role == Role::User);
     let is_busy = ui.reply.read().is_some();
+    let drafting = ui.generating.read().and_then(|generation| generation.draft);
     let ready = ui.ready(ui.library.read().selected_model);
     let mut last = use_signal(|| None::<std::rc::Rc<MountedData>>);
     use_effect(move || {
@@ -536,6 +603,10 @@ fn Story() -> Element {
                         button { class: "button quiet", r#type: "button", disabled: *ui.stopping.read(),
                             onclick: move |_| ui.stop(), Icon { name: "stop" } "{language.text(T::Stop)}"
                         }
+                    } else if let Some(kind) = drafting {
+                        button { class: "button quiet", r#type: "button", disabled: true,
+                            "{language.text(kind.progress())}"
+                        }
                     } else if !ready {
                         button { class: "button primary", r#type: "button",
                             onclick: move |_| ui.navigate(Page::Models), "{language.text(T::ConnectModel)}" Icon { name: "arrow" }
@@ -591,12 +662,18 @@ fn Icon(name: &'static str) -> Element {
         "chevron" => "m9 6 6 6-6 6",
         "arrow" => "M4 12h15m-6-6 6 6-6 6",
         "close" => "m6 6 12 12M18 6 6 18",
+        "trash" => "M3 6h18M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7",
         "file" => "M13 3H5v18h14V9zm0 0v6h6",
         "search" => "M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0zm-2 4 6 6",
         "download" => "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4",
         "stop" => "M6 6h12v12H6z",
         "play" => "m8 5 12 7-12 7z",
         "check" => "m5 12 4 4L19 6",
+        "guide" => {
+            "M22 12a10 10 0 1 0-20 0 10 10 0 0 0 20 0zM9 9a3 3 0 1 1 4 2.8c-.8.3-1 1-1 2.2m0 3h.01"
+        }
+        "theme" => "M12 22a10 10 0 1 1 0-20 10 10 0 0 1 0 20zm0-20v20",
+        "spark" => "M12 3c0 5-4 9-9 9 5 0 9 4 9 9 0-5 4-9 9-9-5 0-9-4-9-9z",
         _ => "",
     };
     rsx! {

@@ -9,6 +9,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::draft::{Kind, Preview};
 use crate::i18n::{Key as T, Text};
 use crate::story::{Backend, Message, Model, Settings};
 
@@ -169,16 +170,37 @@ impl Endpoint {
             .context(Text::from(T::MissingTokenCount))
     }
 
-    pub async fn generate(
+    pub async fn generate(&self, messages: Vec<Message>, on_text: impl FnMut(&str)) -> Result<()> {
+        self.generate_with_limit(messages, self.settings.answer_tokens, None, on_text)
+            .await
+    }
+
+    pub async fn draft(&self, kind: Kind, messages: Vec<Message>) -> Result<Preview> {
+        let mut output = String::new();
+        let (answer_tokens, error) = match kind {
+            Kind::Character => (600, T::CharacterInvalid),
+            Kind::Scene => (700, T::SceneInvalid),
+        };
+        self.generate_with_limit(
+            messages,
+            answer_tokens,
+            Some(kind.response_format()),
+            |chunk| {
+                output.push_str(chunk);
+            },
+        )
+        .await?;
+        kind.parse(&output).context(Text::from(error))
+    }
+
+    async fn generate_with_limit(
         &self,
         mut messages: Vec<Message>,
+        answer_tokens: u32,
+        response_format: Option<Value>,
         mut on_text: impl FnMut(&str),
     ) -> Result<()> {
-        let max_prompt = u64::from(
-            self.settings
-                .context
-                .saturating_sub(self.settings.answer_tokens + 32),
-        );
+        let max_prompt = u64::from(self.settings.context.saturating_sub(answer_tokens + 32));
         // Keep the scene instructions, the latest turn, and as much preceding history as fits.
         while let Ok(tokens) = self.tokens(&messages).await {
             if tokens <= max_prompt {
@@ -190,15 +212,19 @@ impl Endpoint {
                 messages.remove(1);
             }
         }
+        let mut request = json!({
+            "model": "local", "messages": messages, "stream": true,
+            "max_tokens": answer_tokens,
+            "temperature": self.settings.temperature,
+            "reasoning_effort": "none",
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+        if let Some(format) = response_format {
+            request["response_format"] = format;
+        }
         let response = self
             .request(reqwest::Method::POST, "/v1/chat/completions")
-            .json(&json!({
-                "model": "local", "messages": messages, "stream": true,
-                "max_tokens": self.settings.answer_tokens,
-                "temperature": self.settings.temperature,
-                "reasoning_effort": "none",
-                "chat_template_kwargs": { "enable_thinking": false }
-            }))
+            .json(&request)
             .send()
             .await
             .context(Text::from(T::EngineConnectionLost))?;

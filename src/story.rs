@@ -105,6 +105,36 @@ impl Scene {
         &self.cast[..self.cast_size.min(self.cast.len())]
     }
 
+    pub fn remove_character(&mut self, index: usize) {
+        let active = self.active_cast().len();
+        if index < active {
+            self.cast.remove(index);
+            self.cast_size = active - 1;
+        }
+    }
+
+    pub fn can_add_generated_character(&self) -> bool {
+        self.cast_size < 12 || self.active_cast().contains(&Character::default())
+    }
+
+    pub fn add_generated_character(&mut self, character: Character) -> bool {
+        if let Some(index) = self
+            .active_cast()
+            .iter()
+            .position(|item| item == &Character::default())
+        {
+            self.cast[index] = character;
+        } else if self.cast_size < 12 {
+            self.cast
+                .resize_with(self.cast.len().max(self.cast_size), Character::default);
+            self.cast.insert(self.cast_size, character);
+            self.cast_size += 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn substitute(&self, text: &str, character: &str) -> String {
         text.replace("{{char}}", character)
             .replace("{{user}}", &self.player)
@@ -216,6 +246,10 @@ impl Default for Settings {
 pub struct Library {
     #[serde(default)]
     pub language: Language,
+    #[serde(default)]
+    pub appearance: Appearance,
+    #[serde(default = "existing_profile_setup")]
+    pub setup_complete: bool,
     pub scenes: Vec<Scene>,
     pub current_scene: Uuid,
     pub models: Vec<Model>,
@@ -225,11 +259,65 @@ pub struct Library {
     pub settings: Settings,
 }
 
+fn existing_profile_setup() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub theme: Theme,
+    pub high_contrast: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Forest,
+    Black,
+    Violet,
+    White,
+    Beige,
+}
+
+impl Theme {
+    pub const ALL: [Self; 5] = [
+        Self::Forest,
+        Self::Black,
+        Self::Violet,
+        Self::White,
+        Self::Beige,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Forest => "forest",
+            Self::Black => "black",
+            Self::Violet => "violet",
+            Self::White => "white",
+            Self::Beige => "beige",
+        }
+    }
+
+    pub fn label(self) -> T {
+        match self {
+            Self::Forest => T::ThemeForest,
+            Self::Black => T::ThemeBlack,
+            Self::Violet => T::ThemeViolet,
+            Self::White => T::ThemeWhite,
+            Self::Beige => T::ThemeBeige,
+        }
+    }
+}
+
 impl Default for Library {
     fn default() -> Self {
         let scene = Scene::sample();
         Self {
             language: Language::default(),
+            appearance: Appearance::default(),
+            setup_complete: false,
             current_scene: scene.id,
             scenes: vec![scene],
             models: vec![],
@@ -361,12 +449,94 @@ mod tests {
         assert!(reopened.scenes == original.scenes);
     }
 
+    #[test]
+    fn setup_and_appearance_are_backward_compatible() {
+        let mut profile = Library::default();
+        assert!(!profile.setup_complete);
+        let mut old = serde_json::to_value(&profile).unwrap();
+        old.as_object_mut().unwrap().remove("setup_complete");
+        old.as_object_mut().unwrap().remove("appearance");
+        let old: Library = serde_json::from_value(old).unwrap();
+        assert!(old.setup_complete);
+        assert!(old.appearance == Appearance::default());
+
+        profile.setup_complete = true;
+        profile.appearance = Appearance {
+            theme: Theme::Violet,
+            high_contrast: true,
+        };
+        let restored: Library =
+            serde_json::from_value(serde_json::to_value(&profile).unwrap()).unwrap();
+        assert!(restored.setup_complete);
+        assert!(restored.appearance == profile.appearance);
+    }
+
+    #[test]
+    fn generated_characters_use_an_empty_slot_and_preserve_existing_cast() {
+        let mut scene = Scene::new(Language::English);
+        let first = Character {
+            name: "Mira".into(),
+            ..Default::default()
+        };
+        let second = Character {
+            name: "Nika".into(),
+            ..Default::default()
+        };
+        assert!(scene.add_generated_character(first.clone()));
+        assert_eq!(scene.cast_size, 1);
+        assert!(scene.add_generated_character(second.clone()));
+        assert_eq!(scene.cast_size, 2);
+        assert!(scene.active_cast() == [first.clone(), second.clone()]);
+        scene.cast_size = 1;
+        assert!(scene.add_generated_character(Character {
+            name: "Ilya".into(),
+            ..Default::default()
+        }));
+        assert!(scene.cast[0] == first && scene.cast[2] == second);
+    }
+
+    #[test]
+    fn removes_only_the_selected_active_character_and_keeps_inactive_slots() {
+        let mut scene = Scene::new(Language::English);
+        scene.cast = ["Mira", "Nika", "Ilya", "Lea"]
+            .map(|name| Character {
+                name: name.into(),
+                ..Default::default()
+            })
+            .into();
+        scene.cast_size = 3;
+        scene.remove_character(3);
+        scene.remove_character(1);
+        assert_eq!(scene.cast_size, 2);
+        assert_eq!(
+            scene
+                .active_cast()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Mira", "Ilya"]
+        );
+        assert_eq!(scene.cast[2].name, "Lea");
+        scene.remove_character(1);
+        scene.remove_character(0);
+        assert!(scene.active_cast().is_empty());
+        assert_eq!(scene.cast_size, 0);
+        assert_eq!(scene.cast[0].name, "Lea");
+    }
+
     #[cfg(all(windows, feature = "portable"))]
     #[test]
     fn portable_library_restores_asset_paths_after_its_folder_moves() {
+        for folder in ["EasyNovel-data", "EasyNovell-data"] {
+            verify_portable_asset_paths(folder);
+        }
+    }
+
+    #[cfg(all(windows, feature = "portable"))]
+    fn verify_portable_asset_paths(folder: &str) {
         let temp = tempfile::tempdir().unwrap();
         let before = temp.path().join("first copy");
-        let data = before.join("EasyNovell-data");
+        let data = before.join(folder);
         let external = temp.path().join("external.gguf");
         let mut library = Library::default();
         library.add_model(Model {
@@ -391,7 +561,7 @@ mod tests {
 
         let after = temp.path().join("second copy");
         fs::rename(&before, &after).unwrap();
-        let moved_data = after.join("EasyNovell-data");
+        let moved_data = after.join(folder);
         let reopened = Library::load(&moved_data).unwrap();
         assert_eq!(
             reopened.models[0].path,

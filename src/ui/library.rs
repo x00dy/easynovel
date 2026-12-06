@@ -92,7 +92,7 @@ fn download(mut ui: Ui, quant: Quant) {
 }
 
 fn start(mut ui: Ui) {
-    if *ui.starting.peek() || ui.transfer.peek().is_some() || ui.reply.peek().is_some() {
+    if *ui.starting.peek() || ui.transfer.peek().is_some() || ui.generating.peek().is_some() {
         return;
     }
     let library = ui.library.peek();
@@ -159,7 +159,7 @@ pub fn Models() -> Element {
         .clone()
         .or_else(|| models::managed_engine(ui.root()).filter(|path| path.is_file()));
     let starting = *ui.starting.read();
-    let generating = ui.reply.read().is_some();
+    let generating = ui.generating.read().is_some();
     let transfer = ui.transfer.read().clone();
     let blocked = starting || generating;
     let catalog_view = catalog.read().clone();

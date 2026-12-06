@@ -1,6 +1,7 @@
 /target/
 /.cargo-cache/
 /dist/
+/EasyNovel-data/
 /EasyNovell-data/
 *.gguf
 *.gguf.part

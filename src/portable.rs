@@ -29,7 +29,8 @@ use crate::{
     story::Library,
 };
 
-const DATA_FOLDER: &str = "EasyNovell-data";
+const DATA_FOLDER: &str = "EasyNovel-data";
+const LEGACY_DATA_FOLDER: &str = "EasyNovell-data";
 const WEBVIEW_FOLDER: &str = "WebView2-158.0.4370.61-x64";
 // Official Microsoft Fixed Version x64 cabinet. The digest identifies this exact release.
 const WEBVIEW_URL: &str = "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/fb04cb1e-4719-4b6d-adbd-c0733f160944/Microsoft.WebView2.FixedVersionRuntime.158.0.4370.61.x64.cab";
@@ -41,11 +42,18 @@ pub fn data_directory() -> Result<PathBuf> {
     let directory = executable
         .parent()
         .context("Executable has no parent folder")?;
-    Ok(models::dunce_path(directory.canonicalize()?).join(DATA_FOLDER))
+    let directory = models::dunce_path(directory.canonicalize()?);
+    crate::existing_data_directory(
+        directory.join(DATA_FOLDER),
+        directory.join(LEGACY_DATA_FOLDER),
+    )
 }
 
 pub fn asset_base(root: &Path) -> &Path {
-    if root.file_name() == Some(OsStr::new(DATA_FOLDER)) {
+    if matches!(
+        root.file_name().and_then(OsStr::to_str),
+        Some(DATA_FOLDER | LEGACY_DATA_FOLDER)
+    ) {
         root.parent().unwrap_or(root)
     } else {
         root

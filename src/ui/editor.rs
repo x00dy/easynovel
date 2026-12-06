@@ -1,15 +1,20 @@
 use dioxus::prelude::*;
 
-use super::{Avatar, Icon, Page, Ui, file_dialog};
-use crate::{cards, i18n::Key as T, story::Character};
+use super::{Avatar, Icon, Page, Ui, file_dialog, generator};
+use crate::{cards, draft::Kind, i18n::Key as T, story::Character};
 
 #[component]
 pub fn Editor() -> Element {
     let ui = use_context::<Ui>();
     let language = ui.language();
-    let mut draft = use_signal(|| ui.library.peek().scene().clone());
-    let scene = draft.read().clone();
-    let changed = scene != *ui.library.read().scene();
+    let mut draft = ui.editor_draft;
+    let mut scene = draft.read().clone();
+    let changed = {
+        let library = ui.library.read();
+        let saved = library.scene();
+        scene.messages.clone_from(&saved.messages);
+        scene != *saved
+    };
     let busy = ui
         .reply
         .read()
@@ -22,12 +27,15 @@ pub fn Editor() -> Element {
             return;
         }
         importing.set(true);
+        let scene_id = draft.peek().id;
         spawn(async move {
             let chosen = file_dialog(language.text(T::ImportCard))
                 .add_filter(language.text(T::CardFilter), &["png", "json"])
                 .pick_file()
                 .await;
-            if let Some(file) = chosen {
+            if let Some(file) = chosen
+                && draft.peek().id == scene_id
+            {
                 match cards::import(file.path(), ui.root()) {
                     Ok(card) => {
                         let mut scene = draft.write();
@@ -77,7 +85,11 @@ pub fn Editor() -> Element {
                     }
                 }
                 section { class: "panel form-panel",
-                    h2 { "{language.text(T::Scene)}" }
+                    div { class: "section-head editor-section-head",
+                        h2 { "{language.text(T::Scene)}" }
+                        generator::Toggle { kind: Kind::Scene }
+                    }
+                    generator::Panel { kind: Kind::Scene }
                     label { "{language.text(T::StoryTitle)}"
                         input { value: "{scene.title}", maxlength: "100", placeholder: "{language.text(T::StoryTitle)}",
                             oninput: move |evt| draft.write().title = evt.value() }
@@ -105,17 +117,22 @@ pub fn Editor() -> Element {
                     }
                 }
                 section { class: "panel form-panel",
-                    div { class: "section-head",
+                    div { class: "section-head editor-section-head",
                         div { h2 { "{language.text(T::Characters)}" } p { "{language.text(T::CastIntro)}" } }
-                        button { r#type: "button", class: "button quiet",
-                            disabled: *importing.read() || scene.cast_size >= 12,
-                            onclick: move |_| import(None), Icon { name: "file" } "{language.text(T::ImportPngJson)}"
+                        div { class: "cast-actions",
+                            generator::Toggle { kind: Kind::Character }
+                            button { r#type: "button", class: "button quiet",
+                                disabled: *importing.read() || scene.cast_size >= 12,
+                                onclick: move |_| import(None), Icon { name: "file" } "{language.text(T::ImportPngJson)}"
+                            }
                         }
                     }
+                    generator::Panel { kind: Kind::Character }
                     label { class: "inline-field",
                         span { "{language.text(T::CharacterCount)}" }
                         select {
                             value: "{scene.cast_size}",
+                            disabled: *importing.read(),
                             onchange: move |evt| {
                                 if let Ok(count) = evt.value().parse::<usize>() {
                                     let mut scene = draft.write();
@@ -131,13 +148,22 @@ pub fn Editor() -> Element {
                     }
                     for (index, character) in scene.active_cast().iter().enumerate() {
                         div { class: "character", key: "{index}",
-                            div { class: "section-head",
+                            div { class: "section-head editor-section-head",
                                 div { class: "character-title",
                                     Avatar { portrait: character.portrait, name: character.name.clone() }
                                     h3 { "{T::CharacterNumber.with([index + 1]).render(language)}" }
                                 }
-                                button { r#type: "button", class: "button quiet compact", disabled: *importing.read(),
-                                    onclick: move |_| import(Some(index)), "{language.text(T::FromCard)}"
+                                div { class: "cast-actions",
+                                    button { r#type: "button", class: "button quiet compact", disabled: *importing.read(),
+                                        onclick: move |_| import(Some(index)), "{language.text(T::FromCard)}"
+                                    }
+                                    button { r#type: "button", class: "button quiet compact remove-character", disabled: *importing.read(),
+                                        aria_label: T::RemoveCharacterNamed.with([if character.name.trim().is_empty() {
+                                            T::CharacterNumber.with([index + 1]).render(language)
+                                        } else { character.name.clone() }]).render(language),
+                                        onclick: move |_| { draft.write().remove_character(index); },
+                                        Icon { name: "trash" } "{language.text(T::RemoveCharacter)}"
+                                    }
                                 }
                             }
                             label { "{language.text(T::Name)}"

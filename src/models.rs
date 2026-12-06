@@ -92,7 +92,7 @@ pub struct Progress {
 
 pub fn web_client() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("EasyNovell/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("EasyNovel/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(40))
         .build()?)

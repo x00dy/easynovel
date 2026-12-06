@@ -1,6 +1,6 @@
 [package]
-name = "easynovell"
-version = "0.1.0"
+name = "easynovel"
+version = "0.2.0"
 edition = "2024"
 
 [features]
@@ -24,6 +24,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.release]
 strip = true
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [target.'cfg(windows)'.dependencies]
 ash = "0.38"
