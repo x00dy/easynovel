@@ -1,0 +1,115 @@
+name: Package EasyNovel v0.3.0 for macOS
+
+on:
+  push:
+    branches: [build/macos-v0.3.0]
+    paths: [.github/workflows/macos-release-v030.yml]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_COMMIT: 55931726c97d864a1f53945995b33d5036eec7b3
+  RELEASE_TAG: v0.3.0
+  ARCHIVE: EasyNovel-macOS-arm64.zip
+
+jobs:
+  macos:
+    name: Build and verify on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+
+      - name: Test and package
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          rustup target add aarch64-apple-darwin
+          cargo test --release --locked --target aarch64-apple-darwin
+          bash scripts/build-macos.sh
+
+      - name: Verify the app launches from the archive
+        run: |
+          ditto -x -k "dist/$ARCHIVE" "$RUNNER_TEMP/easynovel-bundle"
+          app="$RUNNER_TEMP/easynovel-bundle/EasyNovel.app"
+          version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+          test "v$version" = "$RELEASE_TAG"
+          export EASYNOVEL_DATA_DIR="$RUNNER_TEMP/easynovel-smoke"
+          "$app/Contents/MacOS/EasyNovel" > "$RUNNER_TEMP/easynovel.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; cat "$RUNNER_TEMP/easynovel.log"' EXIT
+          sleep 5
+          kill -0 "$app_pid"
+          test -f "$EASYNOVEL_DATA_DIR/app.lock"
+
+      - name: Verify MLX inference when Metal is available
+        run: |
+          if swift -e 'import Darwin; import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
+            cargo test --release --locked --target aarch64-apple-darwin mlx_catalog_download_and_inference -- --ignored --nocapture
+          else
+            echo "Skipping live MLX inference because the runner did not expose a Metal GPU." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save the archive checksum
+        run: |
+          cd dist
+          shasum -a 256 "$ARCHIVE" | tee "$ARCHIVE.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-v0.3.0
+          path: |
+            dist/${{ env.ARCHIVE }}
+            dist/${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  stage-release:
+    name: Stage the v0.3.0 release
+    needs: macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-v0.3.0
+      - name: Create release draft with macOS asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = x00dy/easynovel
+          sha256sum --check "$ARCHIVE.sha256"
+          ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"
+          if tagged_commit="$(gh api "$ref" --jq .object.sha 2>/dev/null)"; then
+            test "$tagged_commit" = "$RELEASE_COMMIT"
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" -f sha="$RELEASE_COMMIT" --silent
+          fi
+
+          cat > release-notes.md <<'NOTES'
+          ## What’s new
+
+          - **Windows CUDA support.** Automatic mode selects the CUDA build of KoboldCpp for a compatible NVIDIA RTX GPU. CPU inference uses the no-CUDA build, and Vulkan is available in Engine settings. Each build downloads the first time it’s needed.
+          - **Gemma 4 presets.** Choose E2B or E4B, including the HauhauCS Uncensored Aggressive variants. Recommendations use detected hardware and the selected context length. Three presets use Q4_K_M. HauhauCS E2B uses the author’s Q4_K_P file.
+          - **Up to 128K context.** Engine settings now supports up to 131,072 tokens, subject to the model and available memory.
+          - **MLX on Apple Silicon.** Filter Hugging Face results by MLX or import a local MLX model folder. EasyNovel installs its local MLX-LM runtime the first time you start an MLX model.
+
+          ## Downloads
+
+          - **Windows x64.** Run EasyNovel-Portable.exe from a writable folder. If your previous profile saved CPU mode, select Automatic in Models → Engine settings to enable GPU detection.
+          - **macOS 14 or later on Apple Silicon.** Extract EasyNovel-macOS-arm64.zip and open EasyNovel.app. The app is ad hoc signed.
+
+          ## SHA-256
+          NOTES
+          printf '\n- %s  EasyNovel-Portable.exe\n' 'fa206aec962b3a820afac1c2a5057df821b8d848599a4a869b7d403454ab4640' >> release-notes.md
+          printf -- '- %s  %s\n' "$(cut -d ' ' -f 1 "$ARCHIVE.sha256")" "$ARCHIVE" >> release-notes.md
+          gh release create "$RELEASE_TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" \
+            --title "EasyNovel v0.3.0" --verify-tag --draft --notes-file release-notes.md
