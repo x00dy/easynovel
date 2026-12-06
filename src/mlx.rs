@@ -10,7 +10,7 @@ use reqwest::Url;
 use tokio::process::Command;
 
 use crate::{
-    i18n::{Key as T, Text},
+    i18n::Key as T,
     models::{self, Progress},
 };
 

@@ -373,7 +373,10 @@ mod live_tests {
                 )],
                 |chunk| response.push_str(chunk),
             )
-            .await?;
+            .await
+            .with_context(|| {
+                std::fs::read_to_string(root.join("engine.log")).unwrap_or_default()
+            })?;
         ensure!(!response.trim().is_empty(), "empty MLX response");
         Ok(())
     }

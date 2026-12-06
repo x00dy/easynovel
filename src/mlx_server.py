@@ -19,8 +19,12 @@ class Handler(server.APIHandler):
         return True
 
     def do_GET(self):
-        if self.authorized():
-            super().do_GET()
+        if not self.authorized():
+            return
+        if self.path == "/health" and self.response_generator.model_provider.tokenizer is None:
+            self.send_error(503)
+            return
+        super().do_GET()
 
     def do_POST(self):
         if not self.authorized():
@@ -28,9 +32,12 @@ class Handler(server.APIHandler):
         if self.path != "/api/extra/tokencount":
             super().do_POST()
             return
+        tokenizer = self.response_generator.model_provider.tokenizer
+        if tokenizer is None:
+            self.send_error(503)
+            return
         try:
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            tokenizer = self.response_generator.model_provider.tokenizer
             messages = payload["messages"]
             if tokenizer.has_chat_template:
                 tokens = tokenizer.apply_chat_template(

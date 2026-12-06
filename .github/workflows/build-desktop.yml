@@ -6,6 +6,8 @@ on:
     branches: [main]
     paths:
       - .github/workflows/build-desktop.yml
+      - src/mlx.rs
+      - src/mlx_server.py
 
 permissions:
   contents: read
@@ -57,11 +59,6 @@ jobs:
           sleep 5
           kill -0 "$app_pid"
           test -f "$EASYNOVEL_DATA_DIR/app.lock"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: EasyNovel-macOS-arm64
-          path: dist/EasyNovel-macOS-arm64.zip
-          if-no-files-found: error
       - name: Run MLX inference when Metal is available
         run: |
           if swift -e 'import Darwin; import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
@@ -69,3 +66,8 @@ jobs:
           else
             echo "The runner does not expose a Metal GPU. MLX inference requires a Mac with a Metal device." >> "$GITHUB_STEP_SUMMARY"
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: EasyNovel-macOS-arm64
+          path: dist/EasyNovel-macOS-arm64.zip
+          if-no-files-found: error
