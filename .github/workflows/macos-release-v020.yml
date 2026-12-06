@@ -1,0 +1,134 @@
+name: EasyNovel v0.2.0 for macOS
+
+on:
+  push:
+    branches:
+      - build/macos-v0.2.0
+    paths:
+      - .github/workflows/macos-release-v020.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: easynovel-macos-release-v020
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: v0.2.0
+  RELEASE_COMMIT: 9b4d1095e78e7e5a0d3a4bef89ecd591e984114d
+  ARCHIVE: EasyNovel-macOS-arm64.zip
+
+jobs:
+  build:
+    name: Build and verify on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+
+      - name: Build and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          cargo +stable test --locked --release --target aarch64-apple-darwin
+          cargo +stable build --locked --release --target aarch64-apple-darwin
+
+      - name: Package and verify the application
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/package"
+          app="$package/EasyNovel.app"
+          iconset="$RUNNER_TEMP/EasyNovel.iconset"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$iconset"
+          install -m 755 target/aarch64-apple-darwin/release/easynovel "$app/Contents/MacOS/EasyNovel"
+
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" static/logo.png --out "$iconset/icon_$size"x"$size.png" >/dev/null
+            double=$((size * 2))
+            sips -z "$double" "$double" static/logo.png --out "$iconset/icon_$size"x"$size@2x.png" >/dev/null
+          done
+          iconutil --convert icns --output "$app/Contents/Resources/EasyNovel.icns" "$iconset"
+
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key><string>EasyNovel</string>
+            <key>CFBundleName</key><string>EasyNovel</string>
+            <key>CFBundleIdentifier</key><string>io.github.x00dy.easynovel</string>
+            <key>CFBundleExecutable</key><string>EasyNovel</string>
+            <key>CFBundleIconFile</key><string>EasyNovel.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+            <key>CFBundleVersion</key><string>0.2.0</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(lipo -archs "$app/Contents/MacOS/EasyNovel")" = arm64
+          codesign --force --sign - "$app"
+          codesign --verify --strict --verbose "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$package/$ARCHIVE"
+
+          verified="$RUNNER_TEMP/verified"
+          ditto -x -k "$package/$ARCHIVE" "$verified"
+          app="$verified/EasyNovel.app"
+          codesign --verify --strict --verbose "$app"
+          export EASYNOVEL_DATA_DIR="$RUNNER_TEMP/easynovel-smoke"
+          "$app/Contents/MacOS/EasyNovel" > "$RUNNER_TEMP/easynovel.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; cat "$RUNNER_TEMP/easynovel.log"' EXIT
+          sleep 5
+          kill -0 "$app_pid"
+          test -f "$EASYNOVEL_DATA_DIR/app.lock"
+          echo "The arm64 app launched from the verified ZIP."
+          cd "$package"
+          shasum -a 256 "$ARCHIVE" | tee "$ARCHIVE.sha256"
+
+      - name: Preserve the verified archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: easynovel-macos-v0.2.0
+          path: |
+            ${{ runner.temp }}/package/${{ env.ARCHIVE }}
+            ${{ runner.temp }}/package/${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Attach to the existing v0.2.0 release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Retrieve the verified archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: easynovel-macos-v0.2.0
+
+      - name: Upload the macOS asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --check "$ARCHIVE.sha256"
+          tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')"
+          test "$tag_commit" = "$RELEASE_COMMIT"
+          gh release upload "$RELEASE_TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY"
