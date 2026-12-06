@@ -1,0 +1,71 @@
+name: Build EasyNovel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build-desktop.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 portable
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and test
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo test --release --locked --features portable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/build-portable.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: EasyNovel-Windows-x64
+          path: dist/EasyNovel-Portable.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo test --release --locked --target aarch64-apple-darwin
+          bash scripts/build-macos.sh
+      - name: Launch the packaged app
+        run: |
+          ditto -x -k dist/EasyNovel-macOS-arm64.zip "$RUNNER_TEMP/easynovel-bundle"
+          export EASYNOVEL_DATA_DIR="$RUNNER_TEMP/easynovel-smoke"
+          "$RUNNER_TEMP/easynovel-bundle/EasyNovel.app/Contents/MacOS/EasyNovel" > "$RUNNER_TEMP/easynovel.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; cat "$RUNNER_TEMP/easynovel.log"' EXIT
+          sleep 5
+          kill -0 "$app_pid"
+          test -f "$EASYNOVEL_DATA_DIR/app.lock"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: EasyNovel-macOS-arm64
+          path: dist/EasyNovel-macOS-arm64.zip
+          if-no-files-found: error
+      - name: Run MLX inference when Metal is available
+        run: |
+          if swift -e 'import Darwin; import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
+            cargo test --release --locked --target aarch64-apple-darwin mlx_catalog_download_and_inference -- --ignored --nocapture
+          else
+            echo "The runner does not expose a Metal GPU. MLX inference requires a Mac with a Metal device." >> "$GITHUB_STEP_SUMMARY"
+          fi

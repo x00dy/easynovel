@@ -205,12 +205,29 @@ pub struct Model {
     pub name: String,
     pub path: PathBuf,
     pub repo: Option<String>,
+    #[serde(default)]
+    pub format: ModelFormat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum ModelFormat {
+    #[default]
+    Gguf,
+    Mlx,
+}
+
+impl ModelFormat {
+    pub const fn mlx_available() -> bool {
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Backend {
     #[default]
     Cpu,
+    Auto,
+    Cuda,
     Vulkan,
     Metal,
 }
@@ -227,7 +244,9 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let backend = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let backend = if cfg!(windows) {
+            Backend::Auto
+        } else if ModelFormat::mlx_available() {
             Backend::Metal
         } else {
             Backend::Cpu
@@ -543,12 +562,14 @@ mod tests {
             id: Uuid::new_v4(),
             name: "bundled".into(),
             repo: None,
+            format: ModelFormat::Gguf,
             path: data.join("models").join("local.gguf"),
         });
         library.add_model(Model {
             id: Uuid::new_v4(),
             name: "external".into(),
             repo: None,
+            format: ModelFormat::Gguf,
             path: external.clone(),
         });
         library.engine_path = Some(before.join("koboldcpp.exe"));

@@ -73,6 +73,20 @@ impl Language {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
 pub enum Key {
+    DeviceAuto,
+    AutoCuda,
+    AutoCpu,
+    CudaUnavailable,
+    FitCuda,
+    ModelPresets,
+    PresetRecommended,
+    UseModel,
+    ModelFormat,
+    ImportMlx,
+    MlxFilesRequired,
+    MlxUnavailable,
+    MlxRuntimeHint,
+    MlxInstallFailed,
     Appearance,
     Theme,
     ThemeForest,

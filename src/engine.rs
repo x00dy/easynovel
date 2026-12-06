@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::draft::{Kind, Preview};
 use crate::i18n::{Key as T, Text};
-use crate::story::{Backend, Message, Model, Settings};
+use crate::story::{Backend, Message, Model, ModelFormat, Settings};
 
 pub struct Engine {
     child: RefCell<Child>,
@@ -27,16 +27,35 @@ pub struct Endpoint {
     url: String,
     token: String,
     settings: Settings,
+    format: ModelFormat,
 }
 
 impl Engine {
     pub async fn start(
         binary: &Path,
         model: &Model,
-        settings: Settings,
+        mut settings: Settings,
         root: &Path,
     ) -> Result<Self> {
-        crate::models::import(model.path.clone())?;
+        match model.format {
+            ModelFormat::Gguf => {
+                crate::models::import(model.path.clone())?;
+            }
+            ModelFormat::Mlx => {
+                ensure!(ModelFormat::mlx_available(), Text::from(T::MlxUnavailable));
+                crate::models::import_mlx(model.path.clone())?;
+                let config: Value =
+                    serde_json::from_slice(&std::fs::read(model.path.join("config.json"))?)?;
+                if let Some(maximum) = config["text_config"]["max_position_embeddings"]
+                    .as_u64()
+                    .or_else(|| config["max_position_embeddings"].as_u64())
+                    .and_then(|limit| u32::try_from(limit).ok())
+                    .filter(|limit| *limit > 0)
+                {
+                    settings.context = settings.context.min(maximum);
+                }
+            }
+        }
         let reserved = TcpListener::bind(("127.0.0.1", 0))?;
         let port = reserved.local_addr()?.port();
         let token = Uuid::new_v4().simple().to_string();
@@ -52,12 +71,11 @@ impl Engine {
             url: format!("http://127.0.0.1:{port}"),
             token,
             settings,
+            format: model.format,
         };
         let mut command = Command::new(binary);
-        command
-            .arg("--model")
-            .arg(&model.path)
-            .args([
+        if model.format == ModelFormat::Gguf {
+            command.arg("--model").arg(&model.path).args([
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -69,22 +87,31 @@ impl Engine {
                 "--skiplauncher",
                 "--jinja",
                 "--quiet",
-            ])
+            ]);
+            match settings.backend {
+                Backend::Auto | Backend::Cpu => {
+                    command.args(["--usecpu", "--gpulayers", "0"]);
+                }
+                Backend::Cuda => {
+                    command.args(["--usecuda", "--gpulayers", &settings.layers.to_string()]);
+                }
+                Backend::Vulkan => {
+                    command.args(["--usevulkan", "--gpulayers", &settings.layers.to_string()]);
+                }
+                Backend::Metal => {
+                    command.args(["--gpulayers", &settings.layers.to_string()]);
+                }
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if model.format == ModelFormat::Mlx {
+            crate::mlx::configure(&mut command, &model.path, port, &endpoint.token);
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .kill_on_drop(true);
-        match settings.backend {
-            Backend::Cpu => {
-                command.args(["--usecpu", "--gpulayers", "0"]);
-            }
-            Backend::Vulkan => {
-                command.args(["--usevulkan", "--gpulayers", &settings.layers.to_string()]);
-            }
-            Backend::Metal => {
-                command.args(["--gpulayers", &settings.layers.to_string()]);
-            }
-        }
         #[cfg(windows)]
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         #[cfg(all(windows, feature = "portable"))]
@@ -118,7 +145,14 @@ impl Engine {
             }
             let ready = engine
                 .endpoint
-                .request(reqwest::Method::GET, "/v1/models")
+                .request(
+                    reqwest::Method::GET,
+                    if model.format == ModelFormat::Mlx {
+                        "/health"
+                    } else {
+                        "/v1/models"
+                    },
+                )
                 .timeout(Duration::from_secs(2))
                 .send()
                 .await;
@@ -146,6 +180,10 @@ impl Endpoint {
     }
 
     pub async fn abort(&self) -> Result<()> {
+        // MLX-LM stops the generator when the streaming client disconnects.
+        if self.format == ModelFormat::Mlx {
+            return Ok(());
+        }
         self.request(reqwest::Method::POST, "/api/extra/abort")
             .json(&json!({}))
             .timeout(Duration::from_secs(5))
@@ -202,7 +240,12 @@ impl Endpoint {
     ) -> Result<()> {
         let max_prompt = u64::from(self.settings.context.saturating_sub(answer_tokens + 32));
         // Keep the scene instructions, the latest turn, and as much preceding history as fits.
-        while let Ok(tokens) = self.tokens(&messages).await {
+        loop {
+            let tokens = match self.tokens(&messages).await {
+                Ok(tokens) => tokens,
+                Err(error) if self.format == ModelFormat::Mlx => return Err(error),
+                Err(_) => break,
+            };
             if tokens <= max_prompt {
                 break;
             }
@@ -213,13 +256,16 @@ impl Endpoint {
             }
         }
         let mut request = json!({
-            "model": "local", "messages": messages, "stream": true,
+            "model": if self.format == ModelFormat::Mlx { "default_model" } else { "local" },
+            "messages": messages, "stream": true,
             "max_tokens": answer_tokens,
             "temperature": self.settings.temperature,
             "reasoning_effort": "none",
-            "chat_template_kwargs": { "enable_thinking": false }
+            "chat_template_kwargs": { "enable_thinking": false, "enable_thoughts": false }
         });
-        if let Some(format) = response_format {
+        if self.format == ModelFormat::Gguf
+            && let Some(format) = response_format
+        {
             request["response_format"] = format;
         }
         let response = self
@@ -240,6 +286,96 @@ impl Endpoint {
             bail!(T::EngineRejected.with([code.to_string(), detail]));
         }
         read_stream(response, &mut on_text).await
+    }
+}
+
+#[cfg(all(test, any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
+mod live_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an RTX GPU, a local Gemma GGUF, and the managed CUDA download"]
+    async fn rtx_generates_with_a_128k_context() -> Result<()> {
+        let path =
+            std::env::var_os("EASYNOVEL_CUDA_SMOKE_GGUF").context("set the test model path")?;
+        let model = crate::models::import(path.into())?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let backend = crate::hardware::Hardware::detect().automatic_backend();
+        ensure!(backend == Backend::Cuda, "automatic mode must select CUDA");
+        let binary =
+            crate::models::install_engine(&crate::models::web_client()?, root, backend, |_| {})
+                .await?;
+        let settings = Settings {
+            backend,
+            context: 131_072,
+            answer_tokens: 32,
+            ..Settings::default()
+        };
+        let engine = Engine::start(&binary, &model, settings, root)
+            .await
+            .with_context(|| {
+                std::fs::read_to_string(root.join("engine.log")).unwrap_or_default()
+            })?;
+        let mut response = String::new();
+        engine
+            .endpoint
+            .generate(
+                vec![Message::new(
+                    crate::story::Role::User,
+                    "Say hello in one short English sentence.",
+                )],
+                |chunk| response.push_str(chunk),
+            )
+            .await?;
+        ensure!(!response.trim().is_empty(), "empty CUDA response");
+        let log = std::fs::read_to_string(root.join("engine.log"))?;
+        ensure!(
+            log.contains("CUDA0") && log.contains("131072"),
+            "unexpected engine log: {log}"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    #[ignore = "downloads a test model and requires a Metal GPU"]
+    async fn mlx_catalog_download_and_inference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let client = crate::models::web_client()?;
+        let repo = "mlx-community/SmolLM2-135M-Instruct-8bit";
+        let files = crate::models::variants(&client, repo, ModelFormat::Mlx).await?;
+        let weights = files
+            .first()
+            .context("MLX catalog must return the model bundle")?;
+        let model = crate::models::download_model(&client, root, weights, |_| {}).await?;
+        let python = crate::mlx::prepare(root, |_| {}).await.with_context(|| {
+            std::fs::read_to_string(root.join("mlx-install.log")).unwrap_or_default()
+        })?;
+        let settings = Settings {
+            answer_tokens: 32,
+            ..Settings::default()
+        };
+        let engine = Engine::start(&python, &model, settings, root)
+            .await
+            .with_context(|| {
+                std::fs::read_to_string(root.join("engine.log")).unwrap_or_default()
+            })?;
+        let mut response = String::new();
+        engine
+            .endpoint
+            .generate(
+                vec![Message::new(
+                    crate::story::Role::User,
+                    "Say hello in one short English sentence.",
+                )],
+                |chunk| response.push_str(chunk),
+            )
+            .await?;
+        ensure!(!response.trim().is_empty(), "empty MLX response");
+        Ok(())
     }
 }
 

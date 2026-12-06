@@ -10,7 +10,7 @@ use crate::{
     hardware::{Hardware, MemoryEstimate},
     i18n::{Key as T, Text},
     models::{self, Progress, Quant, Repo},
-    story::{Backend, Settings},
+    story::{Backend, Model, ModelFormat, Settings},
 };
 
 #[derive(Clone, Default)]
@@ -23,7 +23,12 @@ enum Catalog {
     Failed(Text),
 }
 
-fn search(mut state: Signal<Catalog>, mut job: Signal<Option<Task>>, input: String) {
+fn search(
+    mut state: Signal<Catalog>,
+    mut job: Signal<Option<Task>>,
+    input: String,
+    format: ModelFormat,
+) {
     if let Some(task) = *job.peek() {
         task.cancel();
     }
@@ -37,10 +42,12 @@ fn search(mut state: Signal<Catalog>, mut job: Signal<Option<Task>>, input: Stri
         let result: anyhow::Result<Catalog> = async {
             let client = models::web_client()?;
             if let Some(repo) = models::exact_repo(&input) {
-                let variants = models::variants(&client, &repo).await?;
+                let variants = models::variants(&client, &repo, format).await?;
                 Ok(Catalog::Files(repo, variants))
             } else {
-                Ok(Catalog::Repos(models::search(&client, &input).await?))
+                Ok(Catalog::Repos(
+                    models::search(&client, &input, format).await?,
+                ))
             }
         }
         .await;
@@ -99,25 +106,46 @@ fn start(mut ui: Ui) {
     let Some(model) = library.model().cloned() else {
         return;
     };
-    let settings = library.settings;
-    let binary = library
-        .engine_path
-        .clone()
-        .or_else(|| models::managed_engine(ui.root()));
+    let mut settings = library.settings;
+    let manual = library.engine_path.clone();
     drop(library);
     ui.clear_feedback();
     ui.starting.set(true);
     ui.engine.set(None);
     spawn_forever(async move {
         let result = async {
-            let binary = match binary {
-                Some(existing) if existing.is_file() => existing,
-                _ => {
-                    let client = models::web_client()?;
-                    models::install_engine(&client, ui.root(), |progress| {
-                        ui.transfer.set(Some(progress))
-                    })
-                    .await?
+            let binary = if model.format == ModelFormat::Mlx {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    crate::mlx::prepare(ui.root(), |progress| ui.transfer.set(Some(progress)))
+                        .await?
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                anyhow::bail!(Text::from(T::MlxUnavailable));
+            } else {
+                if matches!(settings.backend, Backend::Auto | Backend::Cuda) {
+                    let machine = tokio::task::spawn_blocking(Hardware::detect).await?;
+                    if settings.backend == Backend::Auto {
+                        settings.backend = machine.automatic_backend();
+                    }
+                    anyhow::ensure!(
+                        settings.backend != Backend::Cuda || machine.has_cuda(),
+                        Text::from(T::CudaUnavailable)
+                    );
+                }
+                match engine_path(ui.root(), settings.backend, manual.as_deref())
+                    .filter(|path| path.is_file())
+                {
+                    Some(path) => path,
+                    None => {
+                        models::install_engine(
+                            &models::web_client()?,
+                            ui.root(),
+                            settings.backend,
+                            |progress| ui.transfer.set(Some(progress)),
+                        )
+                        .await?
+                    }
                 }
             };
             ui.transfer.set(None);
@@ -136,11 +164,36 @@ fn start(mut ui: Ui) {
     });
 }
 
+fn engine_path(
+    root: &std::path::Path,
+    backend: Backend,
+    manual: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    // A custom no-CUDA executable can otherwise fall back to CPU silently for --usecuda.
+    manual
+        .filter(|path| backend != Backend::Cuda && path.is_file())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| models::managed_engine(root, backend))
+}
+
+fn add_import(ui: Ui, model: anyhow::Result<Model>) {
+    match model {
+        Ok(model) => {
+            if ui.change(|state| state.add_model(model)) {
+                ui.notice(T::ModelAdded);
+            }
+        }
+        Err(error) => ui.failure(error),
+    }
+}
+
 #[component]
 pub fn Models() -> Element {
     let mut ui = use_context::<Ui>();
     let language = ui.language();
     let mut query = use_signal(String::new);
+    let mut format = use_signal(|| ModelFormat::Gguf);
+    let current_format = *format.read();
     let catalog = use_signal(Catalog::default);
     let task = use_signal(|| None::<Task>);
     let mut browsing = use_signal(|| false);
@@ -154,10 +207,16 @@ pub fn Models() -> Element {
     let active = ui.engine.read().as_ref().map(|engine| engine.model_id);
     let settings = state.settings;
     let context = settings.context;
-    let engine_path = state
-        .engine_path
-        .clone()
-        .or_else(|| models::managed_engine(ui.root()).filter(|path| path.is_file()));
+    let mlx_selected = state
+        .model()
+        .is_some_and(|model| model.format == ModelFormat::Mlx);
+    let backend = if settings.backend == Backend::Auto {
+        machine.map_or(Backend::Auto, Hardware::automatic_backend)
+    } else {
+        settings.backend
+    };
+    let engine_path =
+        engine_path(ui.root(), backend, state.engine_path.as_deref()).filter(|path| path.is_file());
     let starting = *ui.starting.read();
     let generating = ui.generating.read().is_some();
     let transfer = ui.transfer.read().clone();
@@ -188,14 +247,7 @@ pub fn Models() -> Element {
                         ui.notice(T::EnginePathSaved);
                     }
                 } else {
-                    match models::import(file.path().to_owned()) {
-                        Ok(model) => {
-                            if ui.change(|state| state.add_model(model)) {
-                                ui.notice(T::ModelAdded);
-                            }
-                        }
-                        Err(error) => ui.failure(error),
-                    }
+                    add_import(ui, models::import(file.path().to_owned()));
                 }
             }
             browsing.set(false);
@@ -210,8 +262,23 @@ pub fn Models() -> Element {
             div { class: "page",
                 div { class: "page-heading",
                     div { h1 { "{language.text(T::Models)}" } p { "{language.text(T::ModelsIntro)}" } }
-                    button { class: "button quiet", disabled: blocked || *browsing.read(),
-                        onclick: move |_| pick(false), Icon { name: "file" } "{language.text(T::ImportGguf)}"
+                    div { class: "cast-actions",
+                        if ModelFormat::mlx_available() {
+                            button { class: "button quiet", disabled: blocked || *browsing.read(),
+                                onclick: move |_| {
+                                    browsing.set(true);
+                                    spawn(async move {
+                                        if let Some(folder) = file_dialog(language.text(T::ImportMlx)).pick_folder().await {
+                                            add_import(ui, models::import_mlx(folder.path().to_owned()));
+                                        }
+                                        browsing.set(false);
+                                    });
+                                }, Icon { name: "file" } "{language.text(T::ImportMlx)}"
+                            }
+                        }
+                        button { class: "button quiet", disabled: blocked || *browsing.read(),
+                            onclick: move |_| pick(false), Icon { name: "file" } "{language.text(T::ImportGguf)}"
+                        }
                     }
                 }
                 section { class: "panel",
@@ -240,6 +307,7 @@ pub fn Models() -> Element {
                                             strong { "{model.name}" }
                                             if let Some(repo) = &model.repo { small { "{repo}" } }
                                             else { small { "{language.text(T::LocalFile)}" } }
+                                            if model.format == ModelFormat::Mlx { small { "MLX" } }
                                         }
                                     }
                                     if on { span { class: "ready-mark", span { class: "status-dot" } "{language.text(T::Ready)}" } }
@@ -259,7 +327,9 @@ pub fn Models() -> Element {
                                 button { class: "button quiet", onclick: move |_| ui.navigate(Page::Story), "{language.text(T::BackToStory)}" Icon { name: "arrow" } }
                             }
                         }
-                        if engine_path.is_none() {
+                        if mlx_selected {
+                            p { class: "field-hint", "{language.text(T::MlxRuntimeHint)}" }
+                        } else if engine_path.is_none() {
                             p { class: "field-hint", "{language.text(T::FirstRunEngineHint)}" }
                         }
                     }
@@ -293,8 +363,19 @@ pub fn Models() -> Element {
                     form { class: "search-form", onsubmit: move |evt| {
                         evt.prevent_default();
                         let input = query.peek().clone();
-                        search(catalog, task, input);
+                        search(catalog, task, input, *format.peek());
                     },
+                        if ModelFormat::mlx_available() {
+                            select { aria_label: language.text(T::ModelFormat),
+                                onchange: move |evt| {
+                                    let next = if evt.value() == "mlx" { ModelFormat::Mlx } else { ModelFormat::Gguf };
+                                    format.set(next);
+                                    search(catalog, task, query.peek().clone(), next);
+                                },
+                                option { value: "gguf", selected: current_format == ModelFormat::Gguf, "GGUF" }
+                                option { value: "mlx", selected: current_format == ModelFormat::Mlx, "MLX" }
+                            }
+                        }
                         input { aria_label: "{language.text(T::SearchHuggingFace)}", placeholder: "{language.text(T::SearchPlaceholder)}",
                             value: "{query.read()}", oninput: move |evt| query.set(evt.value()) }
                         button { class: "button primary", r#type: "submit", Icon { name: "search" } "{language.text(T::Search)}" }
@@ -303,7 +384,7 @@ pub fn Models() -> Element {
                         for family in ["Qwen", "Gemma", "Llama", "Mistral"] {
                             button { class: "chip", onclick: move |_| {
                                 query.set(family.to_owned());
-                                search(catalog, task, family.to_owned());
+                                search(catalog, task, family.to_owned(), *format.peek());
                             }, "{family}" }
                         }
                     }
@@ -311,6 +392,9 @@ pub fn Models() -> Element {
                         hardware.clear();
                         hardware.restart();
                     })}
+                    if current_format == ModelFormat::Gguf {
+                        {preset_panel(ui, machine, context, blocked || transfer.is_some(), &state.models)}
+                    }
                     match catalog_view {
                         Catalog::Empty => rsx! {},
                         Catalog::Loading => rsx! { p { class: "empty-line", role: "status", "{language.text(T::LoadingCatalog)}" } },
@@ -321,12 +405,14 @@ pub fn Models() -> Element {
                                 for repo in repos {
                                     button { class: "catalog-repo", key: "{repo.id}", onclick: {
                                         let id = repo.id.clone();
-                                        move |_| search(catalog, task, id.clone())
+                                        move |_| search(catalog, task, id.clone(), *format.peek())
                                     },
                                         Icon { name: "layers" }
                                         span { class: "row-text", strong { "{repo.id}" }
                                             small { "{T::Downloads.with([repo.downloads]).render(language)}" }
-                                            {model_fit(language, machine, MemoryEstimate::new(repo.q4_size(), repo.parameters(), context), context, true)}
+                                            if current_format == ModelFormat::Gguf {
+                                                {model_fit(language, machine, MemoryEstimate::new(repo.q4_size(), repo.parameters(), context), context, true)}
+                                            }
                                         }
                                         Icon { name: "chevron" }
                                     }
@@ -337,9 +423,14 @@ pub fn Models() -> Element {
                             div { class: "catalog-results",
                                 div { class: "section-head catalog-title",
                                     h3 { "{repo}" }
-                                    button { class: "button quiet compact", onclick: move |_| search(catalog, task, query.peek().clone()), "{language.text(T::RefreshSearch)}" }
+                                    button { class: "button quiet compact", onclick: move |_| search(catalog, task, repo.clone(), *format.peek()), "{language.text(T::RefreshSearch)}" }
                                 }
-                                if variants.is_empty() { p { class: "empty-line", "{language.text(T::NoGgufFiles)}" } }
+                                if variants.is_empty() {
+                                    p { class: "empty-line",
+                                        if current_format == ModelFormat::Mlx { "{language.text(T::MlxFilesRequired)}" }
+                                        else { "{language.text(T::NoGgufFiles)}" }
+                                    }
+                                }
                                 for quant in variants {
                                     div { class: "file-row", key: "{quant.name}",
                                         Icon { name: "file" }
@@ -362,10 +453,16 @@ pub fn Models() -> Element {
                     summary { "{language.text(T::EngineSettings)}" }
                     div { class: "settings-grid",
                         label { "{language.text(T::Device)}"
-                            select { disabled: blocked,
+                            select { disabled: blocked || mlx_selected,
                                 onchange: move |evt| set(|s, value| s.backend = match value.as_str() {
+                                    "auto" => Backend::Auto, "cuda" => Backend::Cuda,
                                     "vulkan" => Backend::Vulkan, "metal" => Backend::Metal, _ => Backend::Cpu
                                 }, evt.value()),
+                                if cfg!(windows) {
+                                    option { value: "auto", selected: settings.backend == Backend::Auto, "{language.text(T::DeviceAuto)}" }
+                                    option { value: "cuda", selected: settings.backend == Backend::Cuda,
+                                        disabled: !machine.is_some_and(Hardware::has_cuda), "CUDA (NVIDIA RTX)" }
+                                }
                                 option { value: "cpu", selected: settings.backend == Backend::Cpu, "{language.text(T::Cpu)}" }
                                 if cfg!(windows) { option { value: "vulkan", selected: settings.backend == Backend::Vulkan, "{language.text(T::Vulkan)}" } }
                                 if cfg!(target_os = "macos") { option { value: "metal", selected: settings.backend == Backend::Metal, "{language.text(T::Metal)}" } }
@@ -373,7 +470,7 @@ pub fn Models() -> Element {
                         }
                         label { "{language.text(T::ContextTokens)}"
                             select { disabled: blocked, onchange: move |evt| set(|s, v| { if let Ok(n) = v.parse() { s.context = n; } }, evt.value()),
-                                for value in [2048, 4096, 8192, 12288, 16384, 32768] {
+                                for value in [2048, 4096, 8192, 12288, 16384, 32768, 65536, 98304, 131072] {
                                     option { value: "{value}", selected: value == settings.context, "{value}" }
                                 }
                             }
@@ -392,7 +489,7 @@ pub fn Models() -> Element {
                                 }
                             }
                         }
-                        if settings.backend != Backend::Cpu {
+                        if backend != Backend::Cpu && !mlx_selected {
                             label { "{language.text(T::GpuLayers)}"
                                 select { disabled: blocked, onchange: move |evt| set(|s, v| { if let Ok(n) = v.parse() { s.layers = n; } }, evt.value()),
                                     for value in [8, 16, 24, 32, 48, 64, 99] {
@@ -404,14 +501,96 @@ pub fn Models() -> Element {
                             }
                         }
                     }
+                    if settings.backend == Backend::Auto && !mlx_selected {
+                        p { class: "field-hint",
+                            if backend == Backend::Cuda { "{language.text(T::AutoCuda)}" }
+                            else if backend == Backend::Cpu { "{language.text(T::AutoCpu)}" }
+                            else { "{language.text(T::HardwareDetecting)}" }
+                        }
+                    }
                     p { class: "field-hint", "{language.text(T::RestartHint)}" }
-                    div { class: "section-head engine-path",
+                    if mlx_selected {
+                        p { class: "field-hint", "{language.text(T::MlxRuntimeHint)}" }
+                    } else { div { class: "section-head engine-path",
                         div { strong { "KoboldCpp" }
                             if let Some(path) = &engine_path { p { title: "{path.display()}", "{path.display()}" } }
                             else { p { "{language.text(T::EngineInstallHint)}" } }
                         }
-                        button { class: "button quiet compact", disabled: blocked || *browsing.read(),
-                            onclick: move |_| pick(true), "{language.text(T::ChooseFile)}"
+                        if backend != Backend::Cuda {
+                            button { class: "button quiet compact", disabled: blocked || *browsing.read(),
+                                onclick: move |_| pick(true), "{language.text(T::ChooseFile)}"
+                            }
+                        }
+                    } }
+                }
+            }
+        }
+    }
+}
+
+fn preset_panel(
+    ui: Ui,
+    machine: Option<&Hardware>,
+    context: u32,
+    blocked: bool,
+    installed: &[Model],
+) -> Element {
+    use crate::hardware::Advice;
+
+    let language = ui.language();
+    let estimates = models::PRESETS.each_ref().map(|preset| {
+        Some(MemoryEstimate::gemma4_edge(
+            preset.size,
+            preset.parameters,
+            context,
+        ))
+    });
+    let recommended = [false, true].map(|uncensored| {
+        let machine = machine?;
+        models::PRESETS
+            .iter()
+            .enumerate()
+            .filter(|(_, preset)| preset.uncensored == uncensored)
+            .map(|(index, preset)| (index, preset, machine.advise(estimates[index])))
+            .filter(|(_, _, advice)| advice.preference() > 0)
+            .max_by_key(|(_, preset, advice): &(_, _, Advice)| {
+                (
+                    advice.preference(),
+                    if advice.gpu() {
+                        preset.size
+                    } else {
+                        u64::MAX - preset.size
+                    },
+                )
+            })
+            .map(|(index, _, _)| index)
+    });
+    rsx! {
+        section { class: "catalog-results model-presets",
+            h3 { "{language.text(T::ModelPresets)}" }
+            for (index, preset) in models::PRESETS.iter().enumerate() {
+                {
+                    let quant = preset.quant();
+                    let known = installed.iter().find(|model| quant.installed(model)).map(|model| model.id);
+                    rsx! {
+                        div { class: "file-row", key: "{index}",
+                            Icon { name: "layers" }
+                            span { class: "row-text",
+                                strong { "{preset.title}" }
+                                small { "{preset.quantization} · {bytes(preset.size, language)}" }
+                                if recommended.contains(&Some(index)) {
+                                    small { class: "preset-recommended", "{language.text(T::PresetRecommended)}" }
+                                }
+                                {model_fit(language, machine, estimates[index], context, false)}
+                            }
+                            button { class: "button quiet compact", disabled: blocked,
+                                onclick: move |_| {
+                                    if let Some(id) = known { ui.change(|state| state.selected_model = Some(id)); }
+                                    else { download(ui, quant.clone()); }
+                                },
+                                if known.is_some() { "{language.text(T::UseModel)}" }
+                                else { Icon { name: "download" } "{language.text(T::Download)}" }
+                            }
                         }
                     }
                 }

@@ -3,6 +3,8 @@ use std::thread;
 use crate::story::Backend;
 
 #[cfg(windows)]
+mod nvidia;
+#[cfg(windows)]
 mod vulkan;
 
 const MIB: u64 = 1024 * 1024;
@@ -132,18 +134,37 @@ impl MemoryEstimate {
             _ => 320,
         };
         let kv = u64::from(context) * kv_kib_per_token * 1024;
+        Some(Self::with_cache(weights, kv))
+    }
+
+    pub fn gemma4_edge(weights: u64, parameters: u64, context: u32) -> Self {
+        // E2B and E4B reuse the KV caches for their last 20 and 18 layers.
+        // The remaining layers have 512-wide global or 256-wide sliding keys and values.
+        let (full, sliding, heads) = if parameters < 6_000_000_000 {
+            (3, 12, 1)
+        } else {
+            (4, 20, 2)
+        };
+        let tokens = u64::from(context);
+        let sliding_tokens = tokens.min(1536); // 512-token window plus batching and alignment space.
+        let cache = (full * tokens * 512 + sliding * sliding_tokens * 256) * heads * 4;
+        Self::with_cache(weights, cache)
+    }
+
+    fn with_cache(weights: u64, kv: u64) -> Self {
         let buffers = (384 * MIB).max(weights / 20);
-        Some(Self {
+        Self {
             low: weights.saturating_add(buffers).saturating_add(kv),
             high: weights
                 .saturating_add(buffers.saturating_add(384 * MIB))
                 .saturating_add(kv * 2),
-        })
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Advice {
+    Cuda,
     Vulkan,
     Metal,
     Cpu,
@@ -153,6 +174,24 @@ pub enum Advice {
     TooLarge,
     UnknownHardware,
     UnknownSize,
+}
+
+impl Advice {
+    pub fn gpu(self) -> bool {
+        matches!(self, Self::Cuda | Self::Vulkan | Self::Metal)
+    }
+
+    pub fn preference(self) -> u8 {
+        if self.gpu() {
+            return 4;
+        }
+        match self {
+            Self::Cpu => 3,
+            Self::Split => 2,
+            Self::SlowCpu => 1,
+            _ => 0,
+        }
+    }
 }
 
 impl Hardware {
@@ -171,6 +210,20 @@ impl Hardware {
         self.cpu_features.label()
     }
 
+    pub fn has_cuda(&self) -> bool {
+        self.gpus.iter().any(|gpu| gpu.backend == Backend::Cuda)
+    }
+
+    pub fn automatic_backend(&self) -> Backend {
+        if self.has_cuda() {
+            Backend::Cuda
+        } else if crate::story::ModelFormat::mlx_available() {
+            Backend::Metal
+        } else {
+            Backend::Cpu
+        }
+    }
+
     pub fn advise(&self, estimate: Option<MemoryEstimate>) -> Advice {
         let Some(estimate) = estimate else {
             return Advice::UnknownSize;
@@ -187,12 +240,12 @@ impl Hardware {
             .filter(|(gpu, budget)| {
                 *budget >= estimate.high && (gpu.fp16 || !cpu_fits || !fast_cpu)
             })
-            .max_by_key(|(gpu, budget)| (gpu.fp16, *budget));
+            .max_by_key(|(gpu, budget)| (gpu.fp16, gpu.backend == Backend::Cuda, *budget));
         if let Some((gpu, _)) = best_gpu {
-            return if gpu.backend == Backend::Metal {
-                Advice::Metal
-            } else {
-                Advice::Vulkan
+            return match gpu.backend {
+                Backend::Cuda => Advice::Cuda,
+                Backend::Metal => Advice::Metal,
+                _ => Advice::Vulkan,
             };
         }
         if cpu_fits {
@@ -340,7 +393,18 @@ fn system_memory() -> Option<Memory> {
 
 #[cfg(windows)]
 fn graphics() -> Vec<Gpu> {
-    vulkan::devices().unwrap_or_default()
+    let mut cuda = nvidia::devices();
+    let vulkan = vulkan::devices().unwrap_or_default();
+    let other = vulkan
+        .into_iter()
+        .filter(|gpu| {
+            !cuda
+                .iter()
+                .any(|device| device.name.eq_ignore_ascii_case(&gpu.name))
+        })
+        .collect::<Vec<_>>();
+    cuda.extend(other);
+    cuda
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

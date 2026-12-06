@@ -5,6 +5,8 @@ mod draft;
 mod engine;
 mod hardware;
 mod i18n;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mlx;
 mod models;
 #[cfg(all(windows, feature = "portable"))]
 mod portable;

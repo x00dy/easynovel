@@ -15,7 +15,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::i18n::{Key as T, Text};
-use crate::story::Model;
+use crate::story::{Backend, Model, ModelFormat};
+
+mod presets;
+pub use presets::PRESETS;
 
 const HF: &str = "https://huggingface.co";
 static SHARD: LazyLock<Regex> =
@@ -78,9 +81,28 @@ pub struct Quant {
     pub name: String,
     pub size: Option<u64>,
     pub parameters: Option<u64>,
+    pub format: ModelFormat,
     repo: String,
     revision: String,
     files: Vec<RemoteFile>,
+}
+
+impl Quant {
+    pub fn installed(&self, model: &Model) -> bool {
+        model.format == self.format
+            && model.repo.as_deref() == Some(&self.repo)
+            && model.name == self.name
+            && model.path.exists()
+    }
+
+    fn folder(&self, root: &Path) -> Result<PathBuf> {
+        let (owner, repo) = repo_parts(&self.repo)?;
+        Ok(root
+            .join("models")
+            .join(owner)
+            .join(repo)
+            .join(&self.revision))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -131,12 +153,16 @@ pub fn exact_repo(query: &str) -> Option<String> {
     repo_parts(query).is_ok().then(|| query.to_owned())
 }
 
-pub async fn search(client: &Client, query: &str) -> Result<Vec<Repo>> {
+pub async fn search(client: &Client, query: &str, format: ModelFormat) -> Result<Vec<Repo>> {
+    let filter = match format {
+        ModelFormat::Gguf => "gguf",
+        ModelFormat::Mlx => "mlx",
+    };
     let response = client
         .get(hf_url(&["api", "models"])?)
         .query(&[
             ("search", query),
-            ("filter", "gguf"),
+            ("filter", filter),
             ("sort", "downloads"),
             ("direction", "-1"),
             ("limit", "24"),
@@ -149,12 +175,14 @@ pub async fn search(client: &Client, query: &str) -> Result<Vec<Repo>> {
     Ok(checked(response).await?.json().await?)
 }
 
-pub async fn variants(client: &Client, repo: &str) -> Result<Vec<Quant>> {
+pub async fn variants(client: &Client, repo: &str, format: ModelFormat) -> Result<Vec<Quant>> {
     #[derive(Deserialize)]
     struct Details {
         sha: String,
         siblings: Vec<RemoteFile>,
         gguf: Option<GgufMetadata>,
+        #[serde(default)]
+        tags: Vec<String>,
     }
     let (owner, model) = repo_parts(repo)?;
     let response = client
@@ -168,6 +196,27 @@ pub async fn variants(client: &Client, repo: &str) -> Result<Vec<Quant>> {
         info.sha.len() == 40 && info.sha.bytes().all(|b| b.is_ascii_hexdigit()),
         Text::from(T::UnknownRevision)
     );
+    if format == ModelFormat::Mlx {
+        let files: Vec<_> = info
+            .siblings
+            .into_iter()
+            .filter(|file| mlx_file(&file.rfilename))
+            .collect();
+        if !info.tags.iter().any(|tag| tag == "mlx")
+            || !mlx_files_present(files.iter().map(|file| file.rfilename.as_str()))
+        {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![Quant {
+            name: model.to_owned(),
+            size: combined_size(&files),
+            parameters: None,
+            format,
+            repo: repo.to_owned(),
+            revision: info.sha,
+            files,
+        }]);
+    }
     let mut variants = Vec::new();
     for file in info
         .siblings
@@ -205,6 +254,7 @@ pub async fn variants(client: &Client, repo: &str) -> Result<Vec<Quant>> {
             name,
             size: combined_size(&files),
             parameters: info.gguf.as_ref().and_then(GgufMetadata::parameters),
+            format,
             revision: info.sha.clone(),
             repo: repo.to_owned(),
             files,
@@ -235,6 +285,68 @@ fn safe_file(name: &str) -> bool {
 fn is_weights(name: &str) -> bool {
     let name = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
     name.ends_with(".gguf") && !name.contains("mmproj") && !name.starts_with("imatrix")
+}
+
+fn mlx_file(name: &str) -> bool {
+    safe_file(name)
+        && !name.contains('/')
+        && ((name.ends_with(".safetensors") && !name.starts_with("adapter"))
+            || matches!(
+                name,
+                "config.json"
+                    | "generation_config.json"
+                    | "model.safetensors.index.json"
+                    | "tokenizer.json"
+                    | "tokenizer.model"
+                    | "tokenizer_config.json"
+                    | "added_tokens.json"
+                    | "special_tokens_map.json"
+                    | "chat_template.jinja"
+                    | "vocab.json"
+                    | "merges.txt"
+                    | "tekken.json"
+                    | "preprocessor_config.json"
+                    | "processor_config.json"
+            ))
+}
+
+fn mlx_files_present<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+    let mut config = false;
+    let mut weights = false;
+    let mut tokenizer = false;
+    for name in names {
+        config |= name == "config.json";
+        weights |= name.ends_with(".safetensors") && mlx_file(name);
+        tokenizer |= matches!(
+            name,
+            "tokenizer.json" | "tokenizer.model" | "vocab.json" | "tekken.json"
+        );
+    }
+    config && weights && tokenizer
+}
+
+pub fn import_mlx(path: PathBuf) -> Result<Model> {
+    let path = dunce_path(path.canonicalize()?);
+    let names = fs::read_dir(&path)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect::<Vec<_>>();
+    ensure!(
+        mlx_files_present(names.iter().map(String::as_str)),
+        Text::from(T::MlxFilesRequired)
+    );
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context(Text::from(T::UnreadableFilename))?;
+    Ok(Model {
+        id: Uuid::new_v4(),
+        name: name.to_owned(),
+        path,
+        repo: None,
+        format: ModelFormat::Mlx,
+    })
 }
 
 fn gguf_header(path: &Path) -> Result<()> {
@@ -283,6 +395,7 @@ pub fn import(path: PathBuf) -> Result<Model> {
         name,
         path: first,
         repo: None,
+        format: ModelFormat::Gguf,
     })
 }
 
@@ -307,11 +420,7 @@ pub async fn download_model(
     mut progress: impl FnMut(Progress),
 ) -> Result<Model> {
     let (owner, repo) = repo_parts(&quant.repo)?;
-    let folder = root
-        .join("models")
-        .join(owner)
-        .join(repo)
-        .join(&quant.revision);
+    let folder = quant.folder(root)?;
     let mut complete = 0;
     for file in &quant.files {
         let path = folder.join(&file.rfilename);
@@ -336,25 +445,35 @@ pub async fn download_model(
         )
         .await?;
         complete += written;
-        gguf_header(&path)?;
+        if quant.format == ModelFormat::Gguf {
+            gguf_header(&path)?;
+        }
     }
     Ok(Model {
         id: Uuid::new_v4(),
         name: quant.name.clone(),
         repo: Some(quant.repo.clone()),
-        path: folder.join(&quant.files[0].rfilename),
+        format: quant.format,
+        path: match quant.format {
+            ModelFormat::Gguf => folder.join(&quant.files[0].rfilename),
+            ModelFormat::Mlx => folder,
+        },
     })
 }
 
 const ENGINE_VERSION: &str = "v1.126.1";
 
-fn engine_asset() -> Option<(&'static str, &'static str)> {
-    match (env::consts::OS, env::consts::ARCH) {
-        ("windows", "x86_64") => Some((
+fn engine_asset(backend: Backend) -> Option<(&'static str, &'static str)> {
+    match (env::consts::OS, env::consts::ARCH, backend) {
+        ("windows", "x86_64", Backend::Cuda) => Some((
+            "koboldcpp.exe",
+            "4ae233989a2e67d5ea0934f22c6fa9dd4a754dca1b76967238532f1d1a171cd3",
+        )),
+        ("windows", "x86_64", _) => Some((
             "koboldcpp-nocuda.exe",
             "a2696e34510b25a176eb8913a8d460867d25b7476c60676daf66738a9cd3f341",
         )),
-        ("macos", "aarch64") => Some((
+        ("macos", "aarch64", _) => Some((
             "koboldcpp-mac-arm64",
             "52c16bac634f11a8966747386c282536d47f86c0398f91daae5572989c652b51",
         )),
@@ -362,24 +481,25 @@ fn engine_asset() -> Option<(&'static str, &'static str)> {
     }
 }
 
-pub fn managed_engine(root: &Path) -> Option<PathBuf> {
-    let (name, _) = engine_asset()?;
+pub fn managed_engine(root: &Path, backend: Backend) -> Option<PathBuf> {
+    let (name, _) = engine_asset(backend)?;
     Some(root.join("runtime").join(ENGINE_VERSION).join(name))
 }
 
 pub async fn install_engine(
     client: &Client,
     root: &Path,
+    backend: Backend,
     mut progress: impl FnMut(Progress),
 ) -> Result<PathBuf> {
-    let (name, digest) = engine_asset().context(Text::from(T::ManualEngineRequired))?;
-    let path = managed_engine(root).expect("supported platform");
+    let (name, digest) = engine_asset(backend).context(Text::from(T::ManualEngineRequired))?;
+    let path = managed_engine(root, backend).expect("supported platform");
     let url = Url::parse(&format!(
         "https://github.com/LostRuins/koboldcpp/releases/download/{ENGINE_VERSION}/{name}"
     ))?;
     download(client, url, &path, 0, Some(digest), |transferred, total| {
         progress(Progress {
-            title: "KoboldCpp".into(),
+            title: name.into(),
             transferred,
             total,
         });

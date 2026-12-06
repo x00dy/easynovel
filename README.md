@@ -6,6 +6,7 @@ EasyNovel is a desktop app for local AI roleplay. It brings model discovery, cha
 
 - **Local models.** Search Hugging Face, download a GGUF variant, or import a file you already have. EasyNovel manages KoboldCpp and supports model families such as Qwen, Gemma, Llama, and Mistral.
 - **Hardware guidance.** See estimated memory requirements before downloading a model. Recommendations factor in available RAM, VRAM, and context length, and suggest CPU, GPU, or a split between the two.
+- **Gemma presets.** Download Gemma 4 E2B or E4B in Q4_K_M, or choose HauhauCS Uncensored Aggressive. The HauhauCS E2B preset uses the author's Q4_K_P file. Recommendations update when you change the context length.
 - **Scenarios and character cards.** Write a scenario, define your own role, and add up to 12 characters for the model to play. Import PNG or JSON Character Cards, including portraits embedded in PNGs.
 - **Guided setup and drafting.** Follow the first-run guide, then use your local model to draft scenes or characters for review. Use **Remove** on a character and save the scenario to update the cast.
 - **Local story history.** Replies stream as they’re generated. Stories, settings, and portraits are saved locally, so you can reopen a story and continue.
@@ -34,4 +35,7 @@ With a local model running, select **Generate scene** to draft a title, setting,
 
 - `cargo build --release --locked` builds the standard Windows app at `target/release/easynovel.exe`. It uses the system WebView2 Runtime.
 - The portable build uses the system WebView2 Runtime when available and downloads a local Fixed Version runtime when required. Run `.\EasyNovel-Portable.exe --local-webview` to prepare it before moving to another PC. [Microsoft WebView2 distribution guide](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution#the-fixed-version-runtime-distribution-mode)
-- EasyNovel is built with Rust and Dioxus Desktop. The source includes Apple Silicon and Metal support. macOS build and runtime verification are pending.
+- On Windows, **Automatic** selects the managed CUDA build of KoboldCpp on a compatible RTX card and the no-CUDA build for CPU inference otherwise. The app downloads each build when first needed. Vulkan remains available as a manual option. If an existing profile saved **CPU**, choose **Automatic** in **Models → Engine settings** to enable detection.
+- **Engine settings** offers context windows up to 131,072 tokens. The usable length depends on the model and available memory.
+- On Apple Silicon, select **MLX** next to the Hugging Face search field or import a local MLX model folder. The first launch of an MLX model installs a private MLX-LM runtime. You can still use GGUF with KoboldCpp and Metal.
+- To package for macOS 14 or later on an Apple Silicon Mac, install the Rust and Xcode command-line tools and run `bash scripts/build-macos.sh`. The script produces `dist/EasyNovel-macOS-arm64.zip` with an ad hoc-signed `.app`.

@@ -40,6 +40,7 @@ pub fn model_fit(
         })
     };
     let (label, rating) = match advice {
+        Advice::Cuda => (T::FitCuda, "good"),
         Advice::Vulkan => (T::FitVulkan, "good"),
         Advice::Metal => (T::FitMetal, "good"),
         Advice::Cpu => (T::FitCpu, "good"),
@@ -104,7 +105,11 @@ pub fn hardware_panel(
                     for (index, gpu) in machine.gpus.iter().enumerate() {
                         li { key: "{index}",
                             "GPU · {gpu.name}"
-                            if gpu.backend == Backend::Metal { " · Metal" } else { " · Vulkan" }
+                            match gpu.backend {
+                                Backend::Metal => " · Metal",
+                                Backend::Cuda => " · CUDA",
+                                _ => " · Vulkan",
+                            }
                             if gpu.fp16 { " · FP16" }
                             if let Some(memory) = gpu.memory {
                                 if gpu.shared {
