@@ -30,5 +30,3 @@ Run the resulting `dist/EasyNovell-Portable.exe` from a writable local folder. T
 - `cargo build --release --locked` builds the standard Windows app at `target/release/easynovell.exe`. It uses the system WebView2 Runtime.
 - The portable build uses the system WebView2 Runtime when available and downloads a local Fixed Version runtime when required. Run `.\EasyNovell-Portable.exe --local-webview` to prepare it before moving to another PC. [Microsoft WebView2 distribution guide](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution#the-fixed-version-runtime-distribution-mode)
 - EasyNovell is built with Rust and Dioxus Desktop. The source includes Apple Silicon and Metal support. macOS build and runtime verification are pending.
-
-The opening scene illustration in `static/forest.png` was created with ImageGen.
