@@ -11,6 +11,7 @@ mod models;
 #[cfg(all(windows, feature = "portable"))]
 mod portable;
 mod story;
+mod translate;
 mod ui;
 
 use std::{fs, path::PathBuf, sync::OnceLock};

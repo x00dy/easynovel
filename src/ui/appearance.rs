@@ -1,7 +1,10 @@
 use dioxus::prelude::*;
 
 use super::{Icon, Ui};
-use crate::{i18n::Key as T, story::Theme};
+use crate::{
+    i18n::Key as T,
+    story::{Motion, Theme},
+};
 
 #[component]
 pub fn Menu() -> Element {
@@ -40,6 +43,18 @@ pub fn Menu() -> Element {
                             }
                         }
                         "{language.text(T::HighContrast)}"
+                    }
+                    label { "{language.text(T::Motion)}"
+                        select { value: appearance.motion.id(),
+                            onchange: move |event| {
+                                if let Some(motion) = Motion::ALL.into_iter().find(|motion| motion.id() == event.value()) {
+                                    ui.change(|library| library.appearance.motion = motion);
+                                }
+                            },
+                            for motion in Motion::ALL {
+                                option { value: motion.id(), selected: appearance.motion == motion, "{language.text(motion.label())}" }
+                            }
+                        }
                     }
                 }
             }

@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::{
-    hardware::{Advice, Hardware, MemoryEstimate},
+    hardware::{Advice, Gpu, Hardware, Memory, MemoryEstimate},
     i18n::{Key as T, Language},
     story::Backend,
 };
@@ -23,6 +23,34 @@ pub fn bytes(value: u64, language: Language) -> String {
         number.replace('.', ",")
     };
     format!("{number} {unit}")
+}
+
+pub fn ram_description(language: Language, ram: Option<Memory>) -> String {
+    match ram {
+        Some(ram) => match ram.available {
+            Some(free) => T::HardwareRamAvailable
+                .with([bytes(free, language), bytes(ram.total, language)])
+                .render(language),
+            None => T::HardwareRamTotal
+                .with([bytes(ram.total, language)])
+                .render(language),
+        },
+        None => language.text(T::HardwareRamUnknown).to_owned(),
+    }
+}
+
+pub fn gpu_description(language: Language, gpu: &Gpu) -> Option<String> {
+    let message = match (gpu.memory, gpu.shared) {
+        (Some(memory), true) => T::HardwareMetalLimit.with([bytes(memory.total, language)]),
+        (_, true) => T::HardwareShared.into(),
+        (Some(memory), false) => match memory.available {
+            Some(free) => T::HardwareVramAvailable
+                .with([bytes(free, language), bytes(memory.total, language)]),
+            None => T::HardwareVramTotal.with([bytes(memory.total, language)]),
+        },
+        (None, false) => return None,
+    };
+    Some(message.render(language))
 }
 
 pub fn model_fit(
@@ -88,17 +116,7 @@ pub fn hardware_panel(
                         "{T::HardwareCpu.with([machine.cpu_name.clone(), machine.threads.to_string()]).render(language)}"
                         if !machine.cpu_capability().is_empty() { " · {machine.cpu_capability()}" }
                     }
-                    li {
-                        if let Some(ram) = machine.ram {
-                            if let Some(available) = ram.available {
-                                "{T::HardwareRamAvailable.with([bytes(available, language), bytes(ram.total, language)]).render(language)}"
-                            } else {
-                                "{T::HardwareRamTotal.with([bytes(ram.total, language)]).render(language)}"
-                            }
-                        } else {
-                            "{language.text(T::HardwareRamUnknown)}"
-                        }
-                    }
+                    li { "{ram_description(language, machine.ram)}" }
                     if machine.gpus.is_empty() {
                         li { "{language.text(T::HardwareNoGpu)}" }
                     }
@@ -111,16 +129,8 @@ pub fn hardware_panel(
                                 _ => " · Vulkan",
                             }
                             if gpu.fp16 { " · FP16" }
-                            if let Some(memory) = gpu.memory {
-                                if gpu.shared {
-                                    " · {T::HardwareMetalLimit.with([bytes(memory.total, language)]).render(language)}"
-                                } else if let Some(available) = memory.available {
-                                    " · {T::HardwareVramAvailable.with([bytes(available, language), bytes(memory.total, language)]).render(language)}"
-                                } else {
-                                    " · {T::HardwareVramTotal.with([bytes(memory.total, language)]).render(language)}"
-                                }
-                            } else if gpu.shared {
-                                " · {language.text(T::HardwareShared)}"
+                            if let Some(detail) = gpu_description(language, gpu) {
+                                " · {detail}"
                             }
                         }
                     }

@@ -176,7 +176,7 @@ impl SceneDraft {
     }
 }
 
-fn wrapped_json<D: DeserializeOwned, T>(
+pub(crate) fn wrapped_json<D: DeserializeOwned, T>(
     output: &str,
     convert: impl Fn(D) -> Option<T>,
 ) -> Option<T> {

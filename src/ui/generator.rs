@@ -1,6 +1,6 @@
 use dioxus::{core::spawn_forever, prelude::*};
 
-use super::{Generation, Icon, Page, Ui};
+use super::{Generation, GenerationKind, Icon, Page, Ui};
 use crate::{
     draft::{Kind, Preview},
     i18n::Key as T,
@@ -76,7 +76,7 @@ fn generate(mut ui: Ui, kind: Kind) {
     });
     ui.generating.set(Some(Generation {
         task,
-        draft: Some(kind),
+        kind: GenerationKind::Draft(kind),
     }));
 }
 
@@ -105,7 +105,8 @@ pub(super) fn Panel(kind: Kind) -> Element {
     let language = ui.language();
     let generation = *ui.generating.read();
     let busy = generation.is_some();
-    let drafting = generation.is_some_and(|generation| generation.draft == Some(kind));
+    let drafting =
+        generation.is_some_and(|generation| generation.kind == GenerationKind::Draft(kind));
     let ready = ui.ready(ui.library.read().selected_model);
     let has_room = kind == Kind::Scene || ui.editor_draft.read().can_add_generated_character();
     let can_generate =

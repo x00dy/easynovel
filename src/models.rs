@@ -14,9 +14,13 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-use crate::i18n::{Key as T, Text};
 use crate::story::{Backend, Model, ModelFormat};
+use crate::{
+    hardware::MemoryEstimate,
+    i18n::{Key as T, Text},
+};
 
+mod gguf;
 mod presets;
 pub use presets::PRESETS;
 
@@ -325,6 +329,90 @@ fn mlx_files_present<'a>(names: impl Iterator<Item = &'a str>) -> bool {
     config && weights && tokenizer
 }
 
+#[derive(Clone, Copy)]
+pub struct LocalModelMemory {
+    weights: u64,
+    gemma_parameters: Option<u64>,
+}
+
+impl LocalModelMemory {
+    pub fn estimate(self, context: u32) -> MemoryEstimate {
+        if let Some(parameters) = self.gemma_parameters {
+            MemoryEstimate::gemma4_edge(self.weights, parameters, context)
+        } else {
+            MemoryEstimate::new(Some(self.weights), None, context).expect("nonempty weights")
+        }
+    }
+}
+
+pub fn local_memory(model: &Model) -> Option<LocalModelMemory> {
+    let weight = |path: &Path| {
+        let metadata = fs::metadata(path).ok()?;
+        (metadata.is_file() && metadata.len() > 0).then_some(metadata.len())
+    };
+    let weights = match model.format {
+        ModelFormat::Mlx => fs::read_dir(&model.path)
+            .ok()?
+            .try_fold(0_u64, |total, entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return Some(total);
+                };
+                if name.ends_with(".safetensors") && mlx_file(name) {
+                    total.checked_add(weight(&entry.path())?)
+                } else {
+                    Some(total)
+                }
+            })?,
+        ModelFormat::Gguf => {
+            let filename = model.path.file_name()?.to_str()?;
+            if let Some(shard) = SHARD.captures(filename) {
+                let count = shard[3].parse::<u32>().ok()?;
+                if !(1..=512).contains(&count) {
+                    return None;
+                }
+                let stem = &shard[1];
+                (1..=count).try_fold(0_u64, |total, index| {
+                    let path = model
+                        .path
+                        .with_file_name(format!("{stem}-{index:05}-of-{count:05}.gguf"));
+                    total.checked_add(weight(&path)?)
+                })?
+            } else {
+                weight(&model.path)?
+            }
+        }
+    };
+    (weights > 0).then(|| LocalModelMemory {
+        weights,
+        gemma_parameters: PRESETS
+            .iter()
+            .find(|preset| preset.matches_local(model))
+            .map(|preset| preset.parameters),
+    })
+}
+
+pub fn mlx_context_limit(config: &serde_json::Value) -> Option<u32> {
+    config["text_config"]["max_position_embeddings"]
+        .as_u64()
+        .or_else(|| config["max_position_embeddings"].as_u64())
+        .and_then(|limit| u32::try_from(limit).ok())
+        .filter(|limit| *limit > 0)
+}
+
+pub fn local_context_limit(model: &Model) -> Option<u32> {
+    match model.format {
+        ModelFormat::Gguf => gguf::context_limit(&model.path),
+        ModelFormat::Mlx => {
+            let config =
+                serde_json::from_reader(fs::File::open(model.path.join("config.json")).ok()?)
+                    .ok()?;
+            mlx_context_limit(&config)
+        }
+    }
+}
+
 pub fn import_mlx(path: PathBuf) -> Result<Model> {
     let path = dunce_path(path.canonicalize()?);
     let names = fs::read_dir(&path)?
@@ -461,29 +549,34 @@ pub async fn download_model(
     })
 }
 
-const ENGINE_VERSION: &str = "v1.126.1";
+const ENGINE_VERSION: &str = "v1.126.2";
+const PREVIOUS_ENGINE_VERSION: &str = "v1.126.1";
 
 fn engine_asset(backend: Backend) -> Option<(&'static str, &'static str)> {
     match (env::consts::OS, env::consts::ARCH, backend) {
         ("windows", "x86_64", Backend::Cuda) => Some((
             "koboldcpp.exe",
-            "4ae233989a2e67d5ea0934f22c6fa9dd4a754dca1b76967238532f1d1a171cd3",
+            "2307290b5dd7d8a2c37975344627a10af892393c8dcf9a565ebe49b3e4406847",
         )),
         ("windows", "x86_64", _) => Some((
             "koboldcpp-nocuda.exe",
-            "a2696e34510b25a176eb8913a8d460867d25b7476c60676daf66738a9cd3f341",
+            "6943814a54ffdbf7b28d9097882cce866bbca237c35598ba91881932bf2234ac",
         )),
         ("macos", "aarch64", _) => Some((
             "koboldcpp-mac-arm64",
-            "52c16bac634f11a8966747386c282536d47f86c0398f91daae5572989c652b51",
+            "46fdb957b6fd4313c8c4286229814f6339d1d6e3cf76ab2c369bafea88560472",
         )),
         _ => None,
     }
 }
 
-pub fn managed_engine(root: &Path, backend: Backend) -> Option<PathBuf> {
+pub fn cached_engine(root: &Path, backend: Backend) -> Option<PathBuf> {
     let (name, _) = engine_asset(backend)?;
-    Some(root.join("runtime").join(ENGINE_VERSION).join(name))
+    let runtime = root.join("runtime");
+    [ENGINE_VERSION, PREVIOUS_ENGINE_VERSION]
+        .into_iter()
+        .map(|version| runtime.join(version).join(name))
+        .find(|path| path.is_file())
 }
 
 pub async fn install_engine(
@@ -493,7 +586,7 @@ pub async fn install_engine(
     mut progress: impl FnMut(Progress),
 ) -> Result<PathBuf> {
     let (name, digest) = engine_asset(backend).context(Text::from(T::ManualEngineRequired))?;
-    let path = managed_engine(root, backend).expect("supported platform");
+    let path = root.join("runtime").join(ENGINE_VERSION).join(name);
     let url = Url::parse(&format!(
         "https://github.com/LostRuins/koboldcpp/releases/download/{ENGINE_VERSION}/{name}"
     ))?;
@@ -504,7 +597,8 @@ pub async fn install_engine(
             total,
         });
     })
-    .await?;
+    .await
+    .with_context(|| T::EngineDownloadFailed.with([name, ENGINE_VERSION]))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -661,5 +755,26 @@ mod size_tests {
         assert_eq!(combined_size(&files), Some(800));
         files[1].lfs = None;
         assert_eq!(combined_size(&files), None);
+    }
+
+    #[test]
+    fn launch_memory_estimate_includes_all_local_weight_shards() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = folder.path().join("model-00001-of-00002.gguf");
+        let second = folder.path().join("model-00002-of-00002.gguf");
+        fs::File::create(&first).unwrap().set_len(300).unwrap();
+        let model = Model {
+            id: Uuid::nil(),
+            name: "model.gguf".into(),
+            repo: None,
+            format: ModelFormat::Gguf,
+            path: first,
+        };
+        assert!(local_memory(&model).is_none());
+        fs::File::create(second).unwrap().set_len(500).unwrap();
+        assert_eq!(
+            local_memory(&model).map(|memory| memory.estimate(4096)),
+            MemoryEstimate::new(Some(800), None, 4096),
+        );
     }
 }

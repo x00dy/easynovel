@@ -2,10 +2,12 @@ mod appearance;
 mod compatibility;
 mod editor;
 mod generator;
+mod launch;
 mod library;
 mod setup;
+mod translation;
 
-use std::{path::PathBuf, sync::LazyLock};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::LazyLock};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dioxus::{
@@ -70,17 +72,37 @@ struct Reply {
 #[derive(Clone, Copy)]
 struct Generation {
     task: Task,
-    draft: Option<DraftKind>,
+    kind: GenerationKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GenerationKind {
+    Reply,
+    Draft(DraftKind),
+    Translation,
+}
+
+impl GenerationKind {
+    fn editor_status(self) -> Option<T> {
+        match self {
+            Self::Reply => None,
+            Self::Draft(kind) => Some(kind.progress()),
+            Self::Translation => Some(T::TranslatingScenario),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Ui {
     library: Signal<Library>,
     page: Signal<Page>,
+    animate_page: Signal<bool>,
     setup: Signal<Option<setup::Step>>,
     editor_draft: Signal<Scene>,
     character_guide: Signal<generator::Guide>,
     scene_guide: Signal<generator::Guide>,
+    translation_guide: Signal<translation::Guide>,
+    translated_history: Signal<Option<translation::HistoryEdit>>,
     issue: Signal<Option<Text>>,
     info: Signal<Option<Text>>,
     compose: Signal<String>,
@@ -119,6 +141,13 @@ impl Ui {
 
     fn navigate(mut self, page: Page) {
         self.clear_feedback();
+        if page == Page::Models && self.setup.peek().is_some() {
+            self.setup.set(Some(setup::Step::Model));
+            return;
+        }
+        if *self.page.peek() != page {
+            self.animate_page.set(true);
+        }
         self.page.set(page);
     }
 
@@ -169,13 +198,15 @@ impl Ui {
         if self
             .generating
             .peek()
-            .is_some_and(|generation| generation.draft.is_some())
+            .is_some_and(|generation| generation.kind != GenerationKind::Reply)
         {
             self.stop();
         }
         self.editor_draft.set(self.library.peek().scene().clone());
         self.character_guide.set(generator::Guide::default());
         self.scene_guide.set(generator::Guide::default());
+        self.translation_guide.set(translation::Guide::default());
+        self.translated_history.set(None);
     }
 
     fn ready(self, model: Option<Uuid>) -> bool {
@@ -253,7 +284,10 @@ impl Ui {
                 Ok(()) => {}
             }
         });
-        self.generating.set(Some(Generation { task, draft: None }));
+        self.generating.set(Some(Generation {
+            task,
+            kind: GenerationKind::Reply,
+        }));
     }
 
     fn finish_reply(mut self) {
@@ -328,10 +362,13 @@ fn Workspace(initial: Library) -> Element {
     let mut ui = Ui {
         library: use_signal(|| initial),
         page: use_signal(|| Page::Story),
-        setup: use_signal(|| show_setup.then_some(setup::Step::Welcome)),
+        animate_page: use_signal(|| false),
+        setup: use_signal(|| show_setup.then_some(setup::Step::Model)),
         editor_draft: use_signal(|| editor_draft),
         character_guide: use_signal(generator::Guide::default),
         scene_guide: use_signal(generator::Guide::default),
+        translation_guide: use_signal(translation::Guide::default),
+        translated_history: use_signal(|| None),
         issue: use_signal(|| None),
         info: use_signal(|| None),
         compose: use_signal(String::new),
@@ -353,8 +390,9 @@ fn Workspace(initial: Library) -> Element {
         let tag = language.tag();
         let theme = appearance.theme.id();
         let contrast = appearance.high_contrast;
+        let motion = appearance.motion.id();
         document::eval(&format!(
-            "const root = document.documentElement; root.lang = '{tag}'; root.dataset.theme = '{theme}'; root.dataset.contrast = '{contrast}';"
+            "const root = document.documentElement; root.lang = '{tag}'; root.dataset.theme = '{theme}'; root.dataset.contrast = '{contrast}'; root.dataset.motion = '{motion}';"
         ));
     });
     use_future(move || async move {
@@ -371,8 +409,22 @@ fn Workspace(initial: Library) -> Element {
         }
     });
     let (language, _) = preferences();
+    let step = *ui.setup.read();
+    if let Some(step) = step {
+        return rsx! { setup::Guide { step } };
+    }
     let page = *ui.page.read();
+    let page_class = if *ui.animate_page.read() {
+        "workspace-page enter-from-right"
+    } else {
+        "workspace-page"
+    };
     let scene = ui.library.read().current_scene;
+    let content = match page {
+        Page::Story => rsx! { Story { key: "{scene}" } },
+        Page::Scene => rsx! { editor::Editor { key: "{scene}" } },
+        Page::Models => rsx! { library::Models {} },
+    };
     let (title, ready) = {
         let library = ui.library.read();
         (
@@ -387,16 +439,6 @@ fn Workspace(initial: Library) -> Element {
     } else {
         language.text(T::NoRunningModel).into()
     };
-    let issue = ui
-        .issue
-        .read()
-        .as_ref()
-        .map(|message| message.render(language));
-    let info = ui
-        .info
-        .read()
-        .as_ref()
-        .map(|message| message.render(language));
     rsx! {
         div { class: "shell",
             Sidebar {}
@@ -408,43 +450,60 @@ fn Workspace(initial: Library) -> Element {
                             span { class: "status-dot" } span { class: "model-pill-label", "{model_title}" }
                             Icon { name: "chevron" }
                         }
-                        select {
-                            class: "language-select", aria_label: language.text(T::Language), title: language.text(T::Language),
-                            value: language.tag(),
-                            onchange: move |event| {
-                                if let Some(chosen) = Language::from_tag(&event.value()) {
-                                    ui.change(|library| library.language = chosen);
-                                }
-                            },
-                            for option in Language::ALL {
-                                option { key: "{option.tag()}", lang: option.tag(), value: option.tag(),
-                                    selected: option == language, "{option.name()}"
-                                }
-                            }
-                        }
+                        LanguageMenu {}
                         appearance::Menu {}
                     }
                 }
-                if let Some(issue) = issue {
-                    div { class: "notice error", role: "alert",
-                        span { "{issue}" }
-                        button { class: "icon-button", aria_label: language.text(T::CloseMessage), onclick: move |_| ui.issue.set(None), Icon { name: "close" } }
-                    }
-                }
-                if let Some(info) = info {
-                    div { class: "notice", role: "status",
-                        span { "{info}" }
-                        button { class: "icon-button", aria_label: language.text(T::CloseMessage), onclick: move |_| ui.info.set(None), Icon { name: "close" } }
-                    }
-                }
-                if let Some(step) = *ui.setup.read() {
-                    setup::Guide { step }
-                }
+                Feedback {}
                 match page {
-                    Page::Story => rsx! { Story { key: "{scene}" } },
-                    Page::Scene => rsx! { editor::Editor { key: "{scene}" } },
-                    Page::Models => rsx! { library::Models {} },
+                    Page::Story => rsx! {
+                        div { class: page_class, "data-page": "story", {content} }
+                    },
+                    Page::Scene => rsx! {
+                        div { class: page_class, "data-page": "scenario", {content} }
+                    },
+                    Page::Models => rsx! {
+                        div { class: page_class, "data-page": "models", {content} }
+                    },
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn LanguageMenu() -> Element {
+    let ui = use_context::<Ui>();
+    let language = ui.language();
+    rsx! {
+        select { class: "language-select", aria_label: language.text(T::Language), title: language.text(T::Language),
+            value: language.tag(), onchange: move |event| {
+                if let Some(chosen) = Language::from_tag(&event.value()) {
+                    ui.change(|library| library.language = chosen);
+                }
+            },
+            for option in Language::ALL {
+                option { key: "{option.tag()}", lang: option.tag(), value: option.tag(),
+                    selected: option == language, "{option.name()}" }
+            }
+        }
+    }
+}
+
+#[component]
+fn Feedback() -> Element {
+    let mut ui = use_context::<Ui>();
+    let language = ui.language();
+    rsx! {
+        if let Some(issue) = ui.issue.read().as_ref() {
+            div { class: "notice error", role: "alert",
+                span { "{issue.render(language)}" }
+                button { class: "icon-button", aria_label: language.text(T::CloseMessage), onclick: move |_| ui.issue.set(None), Icon { name: "close" } }
+            }
+        } else if let Some(info) = ui.info.read().as_ref() {
+            div { class: "notice", role: "status",
+                span { "{info.render(language)}" }
+                button { class: "icon-button", aria_label: language.text(T::CloseMessage), onclick: move |_| ui.info.set(None), Icon { name: "close" } }
             }
         }
     }
@@ -492,7 +551,10 @@ fn Sidebar() -> Element {
             }
             div { class: "sidebar-bottom",
                 button { class: "nav-button setup-link",
-                    onclick: move |_| ui.setup.set(Some(setup::Step::Welcome)),
+                    onclick: move |_| {
+                        ui.clear_feedback();
+                        ui.setup.set(Some(setup::Step::Model));
+                    },
                     Icon { name: "guide" } span { "{language.text(T::SetupGuide)}" }
                 }
                 div { class: "sidebar-foot", Icon { name: "lock" } span { "{language.text(T::StoredLocally)}" } }
@@ -518,21 +580,26 @@ fn Story() -> Element {
         .last()
         .is_some_and(|message| message.role == Role::User);
     let is_busy = ui.reply.read().is_some();
-    let drafting = ui.generating.read().and_then(|generation| generation.draft);
+    let editor_status = ui
+        .generating
+        .read()
+        .and_then(|generation| generation.kind.editor_status());
     let ready = ui.ready(ui.library.read().selected_model);
-    let mut last = use_signal(|| None::<std::rc::Rc<MountedData>>);
-    use_effect(move || {
-        let _ = ui.reply.read();
-        let _ = ui.library.read();
-        if let Some(anchor) = last.read().clone() {
-            spawn(async move {
-                let _ = anchor.scroll_to(ScrollBehavior::Instant).await;
-            });
+    let scroll = use_hook(|| Rc::new(Cell::new(None::<document::Eval>)));
+    use_drop({
+        let scroll = scroll.clone();
+        move || {
+            if let Some(controller) = scroll.take() {
+                let _ = controller.send(());
+            }
         }
     });
     rsx! {
         section { class: "story-screen",
-            div { class: "story-scroll",
+            div { id: "story-scroll", class: "story-scroll",
+                "data-story": "{scene.id}",
+                "data-replying": if current_reply.is_some() { "true" } else { "false" },
+                onmounted: move |_| scroll.set(Some(document::eval(include_str!("../static/story-scroll.js")))),
                 div { class: "story-content",
                     if !has_messages {
                         div { class: "hero", style: "background-image:linear-gradient(90deg,#101b1680 0%,#101b161a 70%),url('{FOREST.as_str()}')",
@@ -573,15 +640,12 @@ fn Story() -> Element {
                             p { "{message.content}" }
                         }
                     }
-                    if let Some(reply) = current_reply {
+                    if let Some(reply) = &current_reply {
                         article { class: "turn streaming", aria_busy: "true",
                             h2 { "{language.text(T::Narrator)}" }
                             if reply.text.is_empty() { p { class: "thinking", "{language.text(T::WritingReply)}" } }
                             else { p { "{reply.text}" } }
                         }
-                    }
-                    if has_messages {
-                        div { onmounted: move |evt| last.set(Some(evt.data())), class: "scroll-anchor" }
                     }
                 }
             }
@@ -603,9 +667,9 @@ fn Story() -> Element {
                         button { class: "button quiet", r#type: "button", disabled: *ui.stopping.read(),
                             onclick: move |_| ui.stop(), Icon { name: "stop" } "{language.text(T::Stop)}"
                         }
-                    } else if let Some(kind) = drafting {
+                    } else if let Some(status) = editor_status {
                         button { class: "button quiet", r#type: "button", disabled: true,
-                            "{language.text(kind.progress())}"
+                            "{language.text(status)}"
                         }
                     } else if !ready {
                         button { class: "button primary", r#type: "button",
@@ -673,6 +737,7 @@ fn Icon(name: &'static str) -> Element {
             "M22 12a10 10 0 1 0-20 0 10 10 0 0 0 20 0zM9 9a3 3 0 1 1 4 2.8c-.8.3-1 1-1 2.2m0 3h.01"
         }
         "theme" => "M12 22a10 10 0 1 1 0-20 10 10 0 0 1 0 20zm0-20v20",
+        "translate" => "M3 5h12M9 3v2m4 0c-1 6-4 9-9 12m2-9c1 3 3 5 6 7m1 5 4.5-10L22 20m-7-3h5",
         "spark" => "M12 3c0 5-4 9-9 9 5 0 9 4 9 9 0-5 4-9 9-9-5 0-9-4-9-9z",
         _ => "",
     };

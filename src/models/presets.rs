@@ -1,5 +1,5 @@
 use super::{Lfs, Quant, RemoteFile};
-use crate::story::ModelFormat;
+use crate::story::{Model, ModelFormat};
 
 pub struct Preset {
     pub title: &'static str,
@@ -14,6 +14,11 @@ pub struct Preset {
 }
 
 impl Preset {
+    pub(super) fn matches_local(&self, model: &Model) -> bool {
+        model.format == ModelFormat::Gguf
+            && model.path.file_name().is_some_and(|name| name == self.file)
+    }
+
     pub fn quant(&self) -> Quant {
         Quant {
             name: self.file.to_owned(),
@@ -36,26 +41,26 @@ impl Preset {
 
 pub const PRESETS: [Preset; 4] = [
     Preset {
-        title: "Gemma 4 E2B IT",
+        title: "Gemma 4 E2B Base",
         quantization: "Q4_K_M",
         uncensored: false,
-        size: 3_106_738_272,
+        size: 3_427_861_984,
         parameters: 4_647_450_147,
-        repo: "unsloth/gemma-4-E2B-it-GGUF",
-        revision: "0314792d7f1f7e229411f620751375812bb9faf2",
-        file: "gemma-4-E2B-it-Q4_K_M.gguf",
-        digest: "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
+        repo: "mradermacher/gemma-4-E2B-GGUF",
+        revision: "8ac9604b5142320322af3b5dc0ab411ddff89343",
+        file: "gemma-4-E2B.Q4_K_M.gguf",
+        digest: "389c868898bffed97fd178646f88562cafecc6f60983a636bac53b131fd068a2",
     },
     Preset {
-        title: "Gemma 4 E4B IT",
+        title: "Gemma 4 E4B Base",
         quantization: "Q4_K_M",
         uncensored: false,
-        size: 4_977_171_584,
+        size: 5_335_273_984,
         parameters: 7_518_069_290,
-        repo: "unsloth/gemma-4-E4B-it-GGUF",
-        revision: "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
-        file: "gemma-4-E4B-it-Q4_K_M.gguf",
-        digest: "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+        repo: "mradermacher/gemma-4-E4B-GGUF",
+        revision: "acfe21759f5a05011e51df074e8c69734def8956",
+        file: "gemma-4-E4B.Q4_K_M.gguf",
+        digest: "17434a48d7b466313d2f7249500448074138856faecf1c03cd83ad13ca63aa52",
     },
     Preset {
         title: "Gemma 4 E2B Uncensored · HauhauCS",

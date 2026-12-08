@@ -95,7 +95,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    fn budget(&self, ram: Option<u64>) -> Option<u64> {
+    pub fn budget(&self, ram: Option<u64>) -> Option<u64> {
         let memory = self.memory?;
         if self.shared {
             return (self.backend == Backend::Metal)
@@ -224,14 +224,21 @@ impl Hardware {
         }
     }
 
+    pub fn ram_budget(&self) -> Option<u64> {
+        self.ram
+            .map(|ram| ram.budget((2 * GIB).max(ram.total / 6), 512 * MIB))
+    }
+
+    pub fn fast_cpu(&self) -> bool {
+        self.threads >= 6 && self.cpu_features.modern()
+    }
+
     pub fn advise(&self, estimate: Option<MemoryEstimate>) -> Advice {
         let Some(estimate) = estimate else {
             return Advice::UnknownSize;
         };
-        let ram = self
-            .ram
-            .map(|ram| ram.budget((2 * GIB).max(ram.total / 6), 512 * MIB));
-        let fast_cpu = self.threads >= 6 && self.cpu_features.modern();
+        let ram = self.ram_budget();
+        let fast_cpu = self.fast_cpu();
         let cpu_fits = ram.is_some_and(|budget| budget >= estimate.high);
         let best_gpu = self
             .gpus

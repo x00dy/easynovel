@@ -46,12 +46,7 @@ impl Engine {
                 crate::models::import_mlx(model.path.clone())?;
                 let config: Value =
                     serde_json::from_slice(&std::fs::read(model.path.join("config.json"))?)?;
-                if let Some(maximum) = config["text_config"]["max_position_embeddings"]
-                    .as_u64()
-                    .or_else(|| config["max_position_embeddings"].as_u64())
-                    .and_then(|limit| u32::try_from(limit).ok())
-                    .filter(|limit| *limit > 0)
-                {
+                if let Some(maximum) = crate::models::mlx_context_limit(&config) {
                     settings.context = settings.context.min(maximum);
                 }
             }
@@ -229,6 +224,23 @@ impl Endpoint {
         )
         .await?;
         kind.parse(&output).context(Text::from(error))
+    }
+
+    pub async fn translation_request(
+        &self,
+        messages: Vec<Message>,
+        format: Value,
+    ) -> Result<String> {
+        let mut output = String::new();
+        let limit = (self.settings.context / 2).min(1024);
+        let mut endpoint = self.clone();
+        endpoint.settings.temperature = 0.2;
+        endpoint
+            .generate_with_limit(messages, limit, Some(format), |chunk| {
+                output.push_str(chunk)
+            })
+            .await?;
+        Ok(output)
     }
 
     async fn generate_with_limit(

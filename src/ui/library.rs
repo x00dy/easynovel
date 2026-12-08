@@ -4,7 +4,7 @@ use dioxus::{
 };
 
 use super::compatibility::{bytes, hardware_panel, model_fit};
-use super::{Icon, Page, Ui, file_dialog};
+use super::{Icon, Page, Ui, file_dialog, launch};
 use crate::{
     engine::Engine,
     hardware::{Hardware, MemoryEstimate},
@@ -98,15 +98,21 @@ fn download(mut ui: Ui, quant: Quant) {
     ui.download_task.set(Some(task));
 }
 
-fn start(mut ui: Ui) {
+pub(super) fn start(mut ui: Ui, model_id: uuid::Uuid, backend: Backend, context: u32) {
     if *ui.starting.peek() || ui.transfer.peek().is_some() || ui.generating.peek().is_some() {
         return;
     }
     let library = ui.library.peek();
-    let Some(model) = library.model().cloned() else {
+    let Some(model) = library
+        .model()
+        .filter(|model| model.id == model_id)
+        .cloned()
+    else {
         return;
     };
     let mut settings = library.settings;
+    settings.backend = backend;
+    settings.context = context;
     let manual = library.engine_path.clone();
     drop(library);
     ui.clear_feedback();
@@ -123,16 +129,6 @@ fn start(mut ui: Ui) {
                 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                 anyhow::bail!(Text::from(T::MlxUnavailable));
             } else {
-                if matches!(settings.backend, Backend::Auto | Backend::Cuda) {
-                    let machine = tokio::task::spawn_blocking(Hardware::detect).await?;
-                    if settings.backend == Backend::Auto {
-                        settings.backend = machine.automatic_backend();
-                    }
-                    anyhow::ensure!(
-                        settings.backend != Backend::Cuda || machine.has_cuda(),
-                        Text::from(T::CudaUnavailable)
-                    );
-                }
                 match engine_path(ui.root(), settings.backend, manual.as_deref())
                     .filter(|path| path.is_file())
                 {
@@ -173,7 +169,7 @@ fn engine_path(
     manual
         .filter(|path| backend != Backend::Cuda && path.is_file())
         .map(std::path::Path::to_path_buf)
-        .or_else(|| models::managed_engine(root, backend))
+        .or_else(|| models::cached_engine(root, backend))
 }
 
 fn add_import(ui: Ui, model: anyhow::Result<Model>) {
@@ -188,7 +184,7 @@ fn add_import(ui: Ui, model: anyhow::Result<Model>) {
 }
 
 #[component]
-pub fn Models() -> Element {
+pub fn Models(#[props(default)] guided: bool) -> Element {
     let mut ui = use_context::<Ui>();
     let language = ui.language();
     let mut query = use_signal(String::new);
@@ -256,34 +252,40 @@ pub fn Models() -> Element {
     let set = move |change: fn(&mut Settings, String), value: String| {
         ui.change(|state| change(&mut state.settings, value));
     };
+    let imports = rsx! {
+        div { class: "cast-actions",
+            if ModelFormat::mlx_available() {
+                button { class: "button quiet", disabled: blocked || *browsing.read(),
+                    onclick: move |_| {
+                        browsing.set(true);
+                        spawn(async move {
+                            if let Some(folder) = file_dialog(language.text(T::ImportMlx)).pick_folder().await {
+                                add_import(ui, models::import_mlx(folder.path().to_owned()));
+                            }
+                            browsing.set(false);
+                        });
+                    }, Icon { name: "file" } "{language.text(T::ImportMlx)}"
+                }
+            }
+            button { class: "button quiet", disabled: blocked || *browsing.read(),
+                onclick: move |_| pick(false), Icon { name: "file" } "{language.text(T::ImportGguf)}"
+            }
+        }
+    };
 
     rsx! {
         div { class: "page-scroll",
-            div { class: "page",
-                div { class: "page-heading",
-                    div { h1 { "{language.text(T::Models)}" } p { "{language.text(T::ModelsIntro)}" } }
-                    div { class: "cast-actions",
-                        if ModelFormat::mlx_available() {
-                            button { class: "button quiet", disabled: blocked || *browsing.read(),
-                                onclick: move |_| {
-                                    browsing.set(true);
-                                    spawn(async move {
-                                        if let Some(folder) = file_dialog(language.text(T::ImportMlx)).pick_folder().await {
-                                            add_import(ui, models::import_mlx(folder.path().to_owned()));
-                                        }
-                                        browsing.set(false);
-                                    });
-                                }, Icon { name: "file" } "{language.text(T::ImportMlx)}"
-                            }
-                        }
-                        button { class: "button quiet", disabled: blocked || *browsing.read(),
-                            onclick: move |_| pick(false), Icon { name: "file" } "{language.text(T::ImportGguf)}"
-                        }
+            div { class: if guided { "page setup-page" } else { "page" },
+                if !guided {
+                    div { class: "page-heading",
+                        div { h1 { "{language.text(T::Models)}" } p { "{language.text(T::ModelsIntro)}" } }
+                        {imports.clone()}
                     }
                 }
                 section { class: "panel",
-                    div { class: "section-head",
+                    div { class: "section-head editor-section-head",
                         div { h2 { "{language.text(T::LocalLibrary)}" } }
+                        if guided { {imports} }
                         if active.is_some() {
                             button { class: "button quiet compact", disabled: blocked,
                                 onclick: move |_| { ui.engine.set(None); ui.notice(T::ModelStopped); },
@@ -316,17 +318,12 @@ pub fn Models() -> Element {
                         }
                     }
                     if selected.is_some() {
-                        div { class: "form-actions left",
-                            button { class: "button primary", disabled: blocked || transfer.is_some(),
-                                onclick: move |_| start(ui), Icon { name: "play" }
-                                if starting { "{language.text(T::Starting)}" }
-                                else if selected == active { "{language.text(T::RestartModel)}" }
-                                else { "{language.text(T::StartModel)}" }
-                            }
+                        if !guided { div { class: "form-actions left",
+                            launch::Button { restart: selected == active }
                             if active.is_some() && selected == active {
                                 button { class: "button quiet", onclick: move |_| ui.navigate(Page::Story), "{language.text(T::BackToStory)}" Icon { name: "arrow" } }
                             }
-                        }
+                        } }
                         if mlx_selected {
                             p { class: "field-hint", "{language.text(T::MlxRuntimeHint)}" }
                         } else if engine_path.is_none() {
@@ -354,6 +351,11 @@ pub fn Models() -> Element {
                         } else {
                             progress { aria_label: "{language.text(T::Downloading)}" }
                         }
+                    }
+                }
+                if guided {
+                    section { class: "panel setup-picks", aria_label: language.text(T::ModelPresets),
+                        {preset_panel(ui, machine, context, blocked || transfer.is_some(), &state.models)}
                     }
                 }
                 section { class: "panel",
@@ -392,7 +394,7 @@ pub fn Models() -> Element {
                         hardware.clear();
                         hardware.restart();
                     })}
-                    if current_format == ModelFormat::Gguf {
+                    if current_format == ModelFormat::Gguf && !guided {
                         {preset_panel(ui, machine, context, blocked || transfer.is_some(), &state.models)}
                     }
                     match catalog_view {
@@ -452,25 +454,24 @@ pub fn Models() -> Element {
                 details { class: "panel extra engine-settings",
                     summary { "{language.text(T::EngineSettings)}" }
                     div { class: "settings-grid",
-                        label { "{language.text(T::Device)}"
+                        label { "{language.text(T::LaunchGpuBackend)}"
                             select { disabled: blocked || mlx_selected,
                                 onchange: move |evt| set(|s, value| s.backend = match value.as_str() {
                                     "auto" => Backend::Auto, "cuda" => Backend::Cuda,
                                     "vulkan" => Backend::Vulkan, "metal" => Backend::Metal, _ => Backend::Cpu
                                 }, evt.value()),
+                                option { value: "auto", selected: matches!(settings.backend, Backend::Auto | Backend::Cpu), "{language.text(T::DeviceAuto)}" }
                                 if cfg!(windows) {
-                                    option { value: "auto", selected: settings.backend == Backend::Auto, "{language.text(T::DeviceAuto)}" }
                                     option { value: "cuda", selected: settings.backend == Backend::Cuda,
                                         disabled: !machine.is_some_and(Hardware::has_cuda), "CUDA (NVIDIA RTX)" }
                                 }
-                                option { value: "cpu", selected: settings.backend == Backend::Cpu, "{language.text(T::Cpu)}" }
                                 if cfg!(windows) { option { value: "vulkan", selected: settings.backend == Backend::Vulkan, "{language.text(T::Vulkan)}" } }
                                 if cfg!(target_os = "macos") { option { value: "metal", selected: settings.backend == Backend::Metal, "{language.text(T::Metal)}" } }
                             }
                         }
                         label { "{language.text(T::ContextTokens)}"
                             select { disabled: blocked, onchange: move |evt| set(|s, v| { if let Ok(n) = v.parse() { s.context = n; } }, evt.value()),
-                                for value in [2048, 4096, 8192, 12288, 16384, 32768, 65536, 98304, 131072] {
+                                for value in Settings::CONTEXT_OPTIONS {
                                     option { value: "{value}", selected: value == settings.context, "{value}" }
                                 }
                             }
@@ -489,7 +490,7 @@ pub fn Models() -> Element {
                                 }
                             }
                         }
-                        if backend != Backend::Cpu && !mlx_selected {
+                        if !mlx_selected && (backend != Backend::Cpu || machine.is_some_and(|machine| !machine.gpus.is_empty())) {
                             label { "{language.text(T::GpuLayers)}"
                                 select { disabled: blocked, onchange: move |evt| set(|s, v| { if let Ok(n) = v.parse() { s.layers = n; } }, evt.value()),
                                     for value in [8, 16, 24, 32, 48, 64, 99] {
@@ -499,13 +500,6 @@ pub fn Models() -> Element {
                                     }
                                 }
                             }
-                        }
-                    }
-                    if settings.backend == Backend::Auto && !mlx_selected {
-                        p { class: "field-hint",
-                            if backend == Backend::Cuda { "{language.text(T::AutoCuda)}" }
-                            else if backend == Backend::Cpu { "{language.text(T::AutoCpu)}" }
-                            else { "{language.text(T::HardwareDetecting)}" }
                         }
                     }
                     p { class: "field-hint", "{language.text(T::RestartHint)}" }

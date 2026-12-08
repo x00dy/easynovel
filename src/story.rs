@@ -75,7 +75,7 @@ impl Scene {
         }
     }
 
-    fn sample() -> Self {
+    pub fn sample() -> Self {
         Self {
             title: "Where the Light Fades".into(),
             setting: "A house stands beside a forest lake, unmarked on any map. You're looking for a missing guide. The woman who lives there knows why no one lights the lanterns along the old trail anymore.".into(),
@@ -242,6 +242,12 @@ pub struct Settings {
     pub temperature: f32,
 }
 
+impl Settings {
+    pub const CONTEXT_OPTIONS: [u32; 11] = [
+        2048, 4096, 8192, 12288, 16384, 20480, 24576, 32768, 65536, 98304, 131072,
+    ];
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let backend = if cfg!(windows) {
@@ -287,6 +293,36 @@ fn existing_profile_setup() -> bool {
 pub struct Appearance {
     pub theme: Theme,
     pub high_contrast: bool,
+    pub motion: Motion,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Motion {
+    #[default]
+    On,
+    System,
+    Off,
+}
+
+impl Motion {
+    pub const ALL: [Self; 3] = [Self::On, Self::System, Self::Off];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::System => "system",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> T {
+        match self {
+            Self::On => T::MotionOn,
+            Self::System => T::MotionSystem,
+            Self::Off => T::MotionOff,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -332,7 +368,11 @@ impl Theme {
 
 impl Default for Library {
     fn default() -> Self {
-        let scene = Scene::sample();
+        let scene = Scene {
+            title: String::new(),
+            player: String::new(),
+            ..Scene::new(Language::default())
+        };
         Self {
             language: Language::default(),
             appearance: Appearance::default(),
@@ -483,11 +523,20 @@ mod tests {
         profile.appearance = Appearance {
             theme: Theme::Violet,
             high_contrast: true,
+            motion: Motion::System,
         };
         let restored: Library =
             serde_json::from_value(serde_json::to_value(&profile).unwrap()).unwrap();
         assert!(restored.setup_complete);
         assert!(restored.appearance == profile.appearance);
+
+        let mut older = serde_json::to_value(&profile).unwrap();
+        older["appearance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("motion");
+        let upgraded: Library = serde_json::from_value(older).unwrap();
+        assert!(upgraded.appearance.motion == Motion::On);
     }
 
     #[test]
